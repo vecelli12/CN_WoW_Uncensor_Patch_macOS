@@ -548,6 +548,10 @@ static bool dim1_real_vm_read(void *ctx, uint64_t addr, void *buf, size_t len) {
 typedef struct {
     _Atomic uint64_t *p1_done_ns;
     _Atomic uint32_t *waves_done;
+    volatile sig_atomic_t *running;
+    /* Only the writer records these values. The test reads them after join. */
+    uint64_t last_input_ns;
+    uint64_t consumed_ns;
 } dim2_adv_args_t;
 
 static void *dim2_adversarial_cvar_thread(void *arg) {
@@ -580,7 +584,7 @@ static void *dim2_adversarial_cvar_thread(void *arg) {
         { 0x00000000u, 1u, 0u }, /* split-brain float=0.0f / int=1 */
         { 0x3F800000u, 1u, 1u }, /* consistent 1 + default_byte=1 */
         { 0x3F800000u, 0u, 0u }, /* split-brain float=1.0f / int=0 */
-        { 0x3F800000u, 1u, 0u }, /* final consistent 1 well before guard_ms expires */
+        { 0x3F800000u, 1u, 0u }, /* final consistent 1: both fields must be cleared */
     };
     for (int w = 0; w < 6; w++) {
         rng = rng * 1664525u + 1013904223u;
@@ -607,6 +611,29 @@ static void *dim2_adversarial_cvar_thread(void *arg) {
         atomic_store_explicit(&g_fake_cvar.val, kWaves[w].ival, memory_order_release);
         atomic_fetch_add_explicit(a->waves_done, 1u, memory_order_acq_rel);
     }
+
+    /* All seven inputs have been issued, but the final pair can still be
+     * pending. Observe the same mock fields without writing them. Bound
+     * the wait from the last input, independently of setup and scheduling. */
+    a->last_input_ns = test5j_mono_ns();
+    const uint64_t final_wait_ns = 500ULL * 1000000ULL;
+    for (;;) {
+        bool cleared =
+            atomic_load_explicit(&g_fake_cvar.fval, memory_order_acquire) == 0 &&
+            atomic_load_explicit(&g_fake_cvar.val, memory_order_acquire) == 0 &&
+            atomic_load_explicit(&g_fake_default_byte, memory_order_acquire) == 0;
+        /* Sample time after reading so a preempted observer cannot pass late. */
+        uint64_t observed_ns = test5j_mono_ns();
+        if (observed_ns - a->last_input_ns >= final_wait_ns) break;
+        if (cleared) {
+            a->consumed_ns = observed_ns;
+            break;
+        }
+        usleep(1000);
+    }
+    /* On timeout consumed_ns stays zero and the test must fail, even if
+     * the values change between the timeout and the final assertions. */
+    __atomic_store_n(a->running, 0, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -3921,18 +3948,25 @@ int main(int argc, char **argv) {
             atomic_store(&g_fake_cvar.val, 0u);
             _Atomic uint64_t p1_done_ns7i = 0;
             _Atomic uint32_t waves_done7i = 0;
-            dim2_adv_args_t adv = { &p1_done_ns7i, &waves_done7i };
+            volatile sig_atomic_t running7i = 1;
+            dim2_adv_args_t adv = {
+                .p1_done_ns = &p1_done_ns7i, .waves_done = &waves_done7i,
+                .running = &running7i
+            };
+            uint64_t start7i = test5j_mono_ns();
             pthread_t adv_th;
             if (pthread_create(&adv_th, NULL, dim2_adversarial_cvar_thread, &adv) != 0) {
                 fprintf(stderr, "Test 7i: could not start the simulated writer\n");
                 return 1;
             }
-            volatile sig_atomic_t running7i = 1;
+            /* This is a watchdog, not a timer for the simulated inputs.
+             * Leave room for setup, three pairs and the final observation. */
             cnwow_pin_report_t rep7i;
             bool ok_7i = cnwow_pin_uncensor_ex(
                 getpid(), &self_bin7i, def_rva7i, slot_rva7i,
-                3000, 1200, &running7i, on_test5j_phase1_done, &p1_done_ns7i, &rep7i
+                3000, 5000, &running7i, on_test5j_phase1_done, &p1_done_ns7i, &rep7i
             );
+            uint64_t returned7i = test5j_mono_ns();
             pthread_join(adv_th, NULL);
 
             uint32_t final_f7i = atomic_load(&g_fake_cvar.fval);
@@ -3940,7 +3974,7 @@ int main(int argc, char **argv) {
             uint8_t  final_d7i = atomic_load(&g_fake_default_byte);
             uint32_t waves7i   = atomic_load(&waves_done7i);
             int ok_all7i = (rb_split_10 == 1 && rb_split_01 == 1 && rb_ok_00 == 0 && rb_ok_11 == 1 && rb_ptr_bad == -1 &&
-                            ok_7i && rep7i.used_remap &&
+                            ok_7i && rep7i.used_remap && adv.consumed_ns != 0 &&
                             final_f7i == 0u && final_i7i == 0u && final_d7i == 0u &&
                             rep7i.cvar_val_after == 0 && waves7i == 7u &&
                             rep7i.cvar_zero_writes >= 4ULL &&
@@ -3953,7 +3987,15 @@ int main(int argc, char **argv) {
                    (unsigned long long)rep7i.default_zero_writes,
                    (unsigned long long)rep7i.cvar_zero_writes,
                    final_d7i, final_f7i, final_i7i);
-            if (!ok_all7i) fails++;
+            if (!ok_all7i) {
+                fprintf(stderr, "Test 7i timing (ms): phase1=%llu last_input=%.1f "
+                        "consumed=%.1f returned=%.1f (-1 means not observed)\n",
+                        (unsigned long long)rep7i.elapsed_ms,
+                        adv.last_input_ns ? (adv.last_input_ns - start7i) / 1e6 : -1.0,
+                        adv.consumed_ns ? (adv.consumed_ns - start7i) / 1e6 : -1.0,
+                        (returned7i - start7i) / 1e6);
+                fails++;
+            }
         }
     }
 
