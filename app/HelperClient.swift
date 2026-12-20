@@ -164,7 +164,7 @@ struct HelperProtocolSession {
             "cnt=\(snap.instances.count)"
         ]
         for inst in snap.instances {
-            parts.append("\(inst.id)|\(inst.flavor)|\(inst.state)|\(inst.needRestart)|\(inst.restartReason)|\(inst.persisted)|\(inst.firstEffect)|\(inst.retailPatch.map(String.init) ?? "na")|\(inst.retailCoverage)|\(inst.retailStability)|\(inst.launchEpoch)|\(inst.confirmEpoch)")
+            parts.append("\(inst.id)|\(inst.flavor)|\(inst.state)|\(inst.needRestart)|\(inst.restartReason)|\(inst.persisted)|\(inst.extraCachePending)|\(inst.firstEffect)|\(inst.retailPatch.map(String.init) ?? "na")|\(inst.retailCoverage)|\(inst.retailStability)|\(inst.launchEpoch)|\(inst.confirmEpoch)")
         }
         return parts.joined(separator: ";")
     }
@@ -472,6 +472,7 @@ struct HelperProtocolSession {
                   let needRestart = Self.parseStrictBool(kv["restart"]),
                   let reason = kv["reason"],
                   let persisted = Self.parseStrictBool(kv["persisted"]),
+                  let extraPending = Self.parseStrictBool(kv["extra_pending"] ?? "0"),
                   let first = kv["first"],
                   let rpatchRaw = kv["rpatch"],
                   let rcov = kv["rcov"],
@@ -503,7 +504,8 @@ struct HelperProtocolSession {
                 retailCoverage: rcov,
                 retailStability: rstab,
                 launchEpoch: launchTs,
-                confirmEpoch: confirmTs
+                confirmEpoch: confirmTs,
+                extraCachePending: extraPending
             ))
             pendingSnapshot = p
             return HelperIngestResult()

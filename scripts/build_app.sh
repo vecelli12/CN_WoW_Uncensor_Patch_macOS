@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
 APP="$BUILD/CN-WoW Patcher.app"
-APP_VER="${APP_VER:-3.0.0}"
-APP_BUILD="${APP_BUILD:-3100}"
+APP_VER="${APP_VER:-3.0.1}"
+APP_BUILD="${APP_BUILD:-3102}"
 MIN_MACOS="14.0"
 
 CORE_SRCS=(
@@ -24,6 +24,14 @@ HELPER_SRCS=(
     "$ROOT/helper/session_runner.c"
     "$ROOT/helper/proc_watcher.c"
 )
+
+# Refuse to assemble an incomplete distribution, even on incremental builds.
+for notice in LICENSE THIRD_PARTY_NOTICES.txt; do
+    if [ ! -f "$ROOT/$notice" ] || [ ! -s "$ROOT/$notice" ]; then
+        echo "error: expected a nonempty regular file: $notice" >&2
+        exit 1
+    fi
+done
 
 mkdir -p "$BUILD"
 
@@ -102,6 +110,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
 cp "$BUILD/cnwow-gui"    "$APP/Contents/MacOS/CN-WoW Patcher"
 cp "$BUILD/cnwow-helper" "$APP/Contents/Helpers/cnwow-helper"
 cp "$BUILD/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+install -m 0644 "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE.txt"
+install -m 0644 "$ROOT/THIRD_PARTY_NOTICES.txt" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 chmod 755 "$APP/Contents/MacOS/CN-WoW Patcher" "$APP/Contents/Helpers/cnwow-helper"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
@@ -147,6 +157,8 @@ xattr -cr "$APP" 2>/dev/null || true
 # Sign outer bundle without --deep so the pre-signed cnwow-helper preserves its embedded SHA-256 digest
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
+cmp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE.txt"
+cmp "$ROOT/THIRD_PARTY_NOTICES.txt" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 
 BUNDLED_SHA256="$(shasum -a 256 "$APP/Contents/Helpers/cnwow-helper" | awk '{print $1}')"
 if [ "$BUNDLED_SHA256" != "$HELPER_SHA256" ]; then

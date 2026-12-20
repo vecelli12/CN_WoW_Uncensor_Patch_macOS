@@ -94,21 +94,42 @@ jobs:
             ${{ steps.pkg.outputs.zip_path }}
           if-no-files-found: error
 
+      - name: Prepare release notes from README
+        id: notes
+        if: >-
+          github.repository == 'vecelli12/CN_WoW_Uncensor_Patch_macOS' &&
+          github.event_name == 'push' && github.event.created && !github.event.deleted &&
+          startsWith(github.ref, 'refs/tags/v')
+        env:
+          DMG_SHA: ${{ steps.dmg.outputs.dmg_sha }}
+          ZIP_SHA: ${{ steps.pkg.outputs.zip_sha }}
+          HELPER_SHA: ${{ steps.pkg.outputs.helper_sha }}
+        run: |
+          python3 scripts/render_release.py "$GITHUB_REF_NAME" --sha256 "$DMG_SHA" "$ZIP_SHA" "$HELPER_SHA" > build/RELEASE.md
+          test -s build/RELEASE.md
+
+      - name: Refuse to edit an existing release or draft
+        id: unused_tag
+        if: steps.notes.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tags=$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$tags"; then
+            echo "Release or draft already exists for $GITHUB_REF_NAME. Stopping before any edits." >&2
+            exit 1
+          fi
+
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.unused_tag.outcome == 'success'
         uses: softprops/action-gh-release@v2
         with:
           name: CN-WoW Patcher (macOS) ${{ github.ref_name }}
           prerelease: ${{ contains(github.ref_name, '-') }}
-          body: |
-            ### Apple Silicon (M1 / M2 / M3 / M4 / M5 及后续全系) 原生版本
-
-            - **DMG SHA256**: `${{ steps.dmg.outputs.dmg_sha }}`
-            - **ZIP SHA256**: `${{ steps.pkg.outputs.zip_sha }}`
-            - **cnwow-helper SHA256**: `${{ steps.pkg.outputs.helper_sha }}`
-
-            > 首次下载解压并拖入「应用程序」文件夹后，请先按 README 说明在恢复模式放开 SIP 调试限制（`csrutil enable --without debug`）；若提示“已损坏/无法验证开发者”，请执行 `xattr -cr "/Applications/CN-WoW Patcher.app"` 与 `codesign --force --sign - "/Applications/CN-WoW Patcher.app"`（**切勿添加 `--deep`**）后再打开。
-          generate_release_notes: ${{ !contains(github.ref_name, '-') }}
+          body_path: build/RELEASE.md
+          generate_release_notes: false
+          overwrite_files: false
           fail_on_unmatched_files: true
           files: |
             ${{ steps.dmg.outputs.dmg_path }}

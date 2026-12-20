@@ -13,8 +13,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
-#define HELPER_VER        "3.0.0"
-#define HELPER_BUILD      3100
+#define HELPER_VER        "3.0.1"
+#define HELPER_BUILD      3102
 
 volatile sig_atomic_t g_running = 1;
 
@@ -50,6 +50,18 @@ static void on_signal(int sig) {
 }
 #endif
 
+
+void log_cache_startup(int count, bool read_failed, bool init_pending) {
+    if (read_failed) {
+        emit_log("[警告] 后台服务 v%s 已启动，缓存读取失败，已保留原文件", HELPER_VER);
+    } else if (init_pending) {
+        emit_log("[警告] 后台服务 v%s 已启动，缓存初始化未保存", HELPER_VER);
+    } else if (count == 0) {
+        emit_log("后台服务 v%s 已启动，本机暂无缓存记录，首次启动游戏时将自动识别", HELPER_VER);
+    } else {
+        emit_log("后台服务 v%s 已启动，已加载 %d 条缓存记录", HELPER_VER, count);
+    }
+}
 
 uint64_t wall_now_us(void) {
     struct timeval tv;
@@ -105,9 +117,10 @@ int main(int argc, char **argv) {
         pthread_mutex_lock(&g_lock);
         init_server_epoch_locked();
         int noff = g_offset_count;
+        bool read_failed = g_cache_load_degraded;
+        bool init_pending = g_cache_dirty;
         pthread_mutex_unlock(&g_lock);
-        emit_log("后台服务 v%s 已启动 (常驻服务，已加载 %d 条版本偏移)",
-                 HELPER_VER, noff);
+        log_cache_startup(noff, read_failed, init_pending);
     }
 
     unlink(SOCK_PATH);

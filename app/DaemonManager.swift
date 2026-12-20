@@ -1179,8 +1179,8 @@ struct DaemonLifecycleSession {
         case .install, .update:
             return BottomHint(
                 text: bnetRunning
-                    ? "完成后台服务安装后，从战网启动游戏即可自动生效"
-                    : "完成后台服务安装后，点击上方「打开战网」正常进入游戏即可自动生效",
+                    ? "完成后台服务安装后，从战网启动游戏，首次识别后请按提示重开"
+                    : "完成后台服务安装后，点击「打开战网」，首次识别后请按提示重开游戏",
                 tone: bnetRunning ? .gold : .muted
             )
         case .newerDaemon:
@@ -1498,7 +1498,7 @@ struct DaemonLifecycleSession {
             return BattleNetLaunchRecoveryPlan(
                 kind: .installOrReinstallDaemon(installed: installed),
                 alertTitle: "后台服务尚未运行",
-                alertBody: "当前后台反和谐服务未运行，直接进入游戏将不会生效。建议先点击「\(actionTitle)」（仅需输入一次密码，后续开机自动生效），也可以先打开战网更新客户端。",
+                alertBody: "当前后台反和谐服务未运行，直接进入游戏将不会生效。建议先点击「\(actionTitle)」（仅需输入一次密码，后续开机自动待命），也可以先打开战网更新客户端。",
                 primaryButtonTitle: actionTitle,
                 secondaryButtonTitle: "仍打开战网",
                 hasCancelButton: true

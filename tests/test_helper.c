@@ -429,20 +429,16 @@ static void test_offset_cache(const char *tmpdir) {
     g_offset_count = 0;
     g_cache_load_degraded = false;
     bool ev = false;
-    assert(add_offset_locked("BUILTIN-FOREVER",       0x1000, 0x1008, &ev) && !ev);
-    assert(add_offset_locked("BUILTIN-FOREVER-71346", 0x1800, 0x1808, &ev) && !ev);
-    assert(add_offset_locked("BUILTIN-RETAIL",        0x2000, 0x2008, &ev) && !ev);
-    assert(add_offset_locked("BUILTIN-RETAIL-71401",  0x2800, 0x2808, &ev) && !ev);
-    for (int i = 0; i < MAX_OFFSETS - BUILTIN_OFFSETS; i++) {
+    /* No reserved slots: the oldest persisted row is eligible for FIFO eviction. */
+    for (int i = 0; i < MAX_OFFSETS; i++) {
         char u[40];
         snprintf(u, sizeof(u), "DYN-%04d", i);
         assert(add_offset_locked(u, (uint64_t)(0x3000 + i), 0, &ev) && !ev);
     }
     assert(add_offset_locked("DYN-NEWEST", 0x9999, 0x9990, &ev) && ev);
-    assert(strcmp(g_offsets[0].uuid, "BUILTIN-FOREVER") == 0);
-    assert(strcmp(g_offsets[1].uuid, "BUILTIN-FOREVER-71346") == 0);
-    assert(strcmp(g_offsets[2].uuid, "BUILTIN-RETAIL") == 0);
-    assert(strcmp(g_offsets[3].uuid, "BUILTIN-RETAIL-71401") == 0);
+    assert(g_offset_count == MAX_OFFSETS);
+    assert(strcmp(g_offsets[0].uuid, "DYN-0001") == 0);
+    assert(strcmp(g_offsets[MAX_OFFSETS - 1].uuid, "DYN-NEWEST") == 0);
     uint64_t rva = 0, cptr = 0;
     assert(!lookup_offset_locked("DYN-0000", &rva, &cptr));
     assert(lookup_offset_locked("DYN-NEWEST", &rva, &cptr) && rva == 0x9999 && cptr == 0x9990);
@@ -454,15 +450,12 @@ static void test_offset_cache(const char *tmpdir) {
                                         my_uid, NULL, NULL, false, NULL, 0, 0, NULL, NULL));
     g_cache_dirty = false;
 
-    /* Legacy 2-column disk cache MUST NOT overwrite built-in verified entries or clear cvar_ptr_rva (#05)
-     * & R7 P3 #13: strict TSV field parsing rejects malformed/trailing-junk rows while preserving valid 2/3-col rows */
+    /* Legacy rows are ordinary disk records. Preserve valid rows, reject malformed ones. */
     {
         FILE *lf = fopen(cfile, "w");
         assert(lf);
-        fprintf(lf, "E95BF3DF-2B77-32EF-A9BB-E6FE867B8D70\t0xDEAD\n");
-        fprintf(lf, "5289A0CD-ACD6-3AF0-82C4-2528928A1C50\t0xCAFE\t0x0\n");
-        fprintf(lf, "6EB15B05-7B92-3E76-8213-395F6D31C1EC\t0xF00D\t0x0\n");
-        fprintf(lf, "2457A31A-0036-32BA-AB04-B7F5F5FB60D1\t0xBEEF\t0x0\n");
+        fprintf(lf, "OLD-DISK-ROW\t0x1111\t0x1110\n");
+        fprintf(lf, "OLD-DISK-ROW\t0x1111\n");
         fprintf(lf, "DYN-LEGACY-2COL\t0x4444\n");
         fprintf(lf, "DYN-ZERO-CPTR\t0x5555\t0x0\n");
         fprintf(lf, "DYN-GOOD-3COL\t0xABCD\t0xABC0\n");
@@ -483,11 +476,8 @@ static void test_offset_cache(const char *tmpdir) {
 
         bool save_ok = false;
         assert(load_offsets_at_ex(dir, cfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK && save_ok);
-        /* Built-in verified entries preserved intact */
-        assert(lookup_offset_locked("E95BF3DF-2B77-32EF-A9BB-E6FE867B8D70", &rva, &cptr) && rva == 0x6326BD8ULL && cptr == 0x6326B20ULL);
-        assert(lookup_offset_locked("5289A0CD-ACD6-3AF0-82C4-2528928A1C50", &rva, &cptr) && rva == 0x632EBD8ULL && cptr == 0x632EB20ULL);
-        assert(lookup_offset_locked("6EB15B05-7B92-3E76-8213-395F6D31C1EC", &rva, &cptr) && rva == 0x63716B8ULL && cptr == 0x6371600ULL);
-        assert(lookup_offset_locked("2457A31A-0036-32BA-AB04-B7F5F5FB60D1", &rva, &cptr) && rva == 0x63616B8ULL && cptr == 0x6361600ULL);
+        assert(g_offset_count == 5);
+        assert(lookup_offset_locked("OLD-DISK-ROW", &rva, &cptr) && rva == 0x1111ULL && cptr == 0x1110ULL);
         /* Valid legacy 2-column, 0x0 default 3rd column, and 3-column rows all loaded */
         assert(lookup_offset_locked("DYN-LEGACY-2COL", &rva, &cptr) && rva == 0x4444ULL && cptr == 0ULL);
         assert(lookup_offset_locked("DYN-ZERO-CPTR", &rva, &cptr) && rva == 0x5555ULL && cptr == 0ULL);
@@ -518,6 +508,11 @@ static void test_offset_cache(const char *tmpdir) {
 
         bool save_ok = false;
         assert(load_offsets_at_ex(cf_dir, cf_file, my_uid, NULL, &save_ok) == CACHE_LOAD_MISSING && save_ok);
+        assert(g_offset_count == 0);
+        struct stat empty_st;
+        assert(stat(cf_file, &empty_st) == 0 && empty_st.st_size == 0);
+        assert(load_offsets_at_ex(cf_dir, cf_file, my_uid, NULL, &save_ok) == CACHE_LOAD_OK && save_ok);
+        assert(g_offset_count == 0 && !g_cache_dirty && !g_cache_load_degraded);
 
         /* Order 1: (0x1000, 0x1110) then conflicting (0x2000, 0) -> MUST reject & keep (0x1000, 0x1110) */
         assert(sync_and_persist_offsets_ex(cf_dir, cf_file, my_uid, NULL, NULL,
@@ -759,10 +754,8 @@ static void test_offset_cache(const char *tmpdir) {
          *  - Conflict MUST be judged against the pre-eviction disk snapshot so [N, K'] never
          *    evicts K first and resurrects conflicting K'=0x2000 as a brand-new record! */
         for (int scenario = 0; scenario < 6; scenario++) {
-            /* scenario 0,1: 63 entries (59 dyn + 4 builtin), K oldest, order [K',N] / [N,K']
-             * scenario 2,3: 64 entries (60 dyn + 4 builtin), K 2nd-oldest, order [K',N] / [N,K']
-             * scenario 4,5: 64 entries (60 dyn + 4 builtin), K oldest, order [K',N] / [N,K'] */
-            int ndyn = (scenario < 2) ? (MAX_OFFSETS - BUILTIN_OFFSETS - 1) : (MAX_OFFSETS - BUILTIN_OFFSETS);
+            /* Both insertion orders at 63 rows, then 64 with K second-oldest or oldest. */
+            int ndyn = (scenario < 2) ? MAX_OFFSETS - 1 : MAX_OFFSETS;
             int k_pos = (scenario >= 2 && scenario < 4) ? 1 : 0;
             bool n_first = ((scenario & 1) != 0);
 
@@ -3769,7 +3762,7 @@ static void test_04c_submit_rejection_vs_write_error(const char *tmpdir) {
         snprintf(cfile, sizeof(cfile), "%s/offsets.tsv", cdir);
         assert(mkdir(cdir, 0700) == 0);
 
-        int ndyn = (sc == 0) ? (MAX_OFFSETS - BUILTIN_OFFSETS - 1) : (MAX_OFFSETS - BUILTIN_OFFSETS);
+        int ndyn = (sc == 0) ? MAX_OFFSETS - 1 : MAX_OFFSETS;
         int k_idx = (sc == 1) ? 1 : 0;
 
         pthread_mutex_lock(&g_lock);
@@ -3842,8 +3835,8 @@ static void test_04c_submit_rejection_vs_write_error(const char *tmpdir) {
         bool saw_conflict_warn = false, saw_fail_log = false, saw_ok_log = false, saw_wfail_log = false;
         for (int li = 0; li < log_cnt; li++) {
             if (strstr(g_log_ring[li], "拒绝写入冲突的同 UUID 偏移记录")) saw_conflict_warn = true;
-            if (strstr(g_log_ring[li], "新版本自动校准失败")) saw_fail_log = true;
-            if (strstr(g_log_ring[li], "新版本校准成功")) saw_ok_log = true;
+            if (strstr(g_log_ring[li], "游戏版本识别失败")) saw_fail_log = true;
+            if (strstr(g_log_ring[li], "游戏版本识别完成")) saw_ok_log = true;
             if (strstr(g_log_ring[li], "缓存写盘失败")) saw_wfail_log = true;
         }
 
@@ -4084,23 +4077,17 @@ static void test_sidecar_r5(const char *tmpdir) {
         offset_entry_t v247_readback[MAX_OFFSETS];
         int n247 = 0;
         assert(read_offsets_stage_from_dir(cdir, mfile, my_uid, NULL, v247_readback, &n247) == CACHE_LOAD_OK);
-        assert(n247 >= 7); /* 4 builtins + 3 dynamic */
+        assert(n247 == 3); /* Only the two imported records and the newly saved one. */
     }
 
-    /* 2. Missing sidecar -> built-in Retail/Forever valid, dynamic UUID returns SIDECAR_MATCH_MISSING
-     *    (main table stays unaffected and NOT degraded!) */
+    /* 2. A missing sidecar never fabricates entries or degrades the main table. */
     {
         assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_MISSING);
         pthread_mutex_lock(&g_lock);
         assert(!g_cache_load_degraded);
         assert(!g_sidecar_load_degraded);
         sidecar_offset_entry_t got;
-        assert(lookup_sidecar_for_main_locked("2457A31A-0036-32BA-AB04-B7F5F5FB60D1",
-                                              0x63616B8ULL, 0x6361600ULL, &got) == SIDECAR_MATCH_VALID);
-        assert(got.cxa_guard_rva == 0x63615D0ULL && got.locale_db_rva == 0x3D68668ULL);
-        assert(lookup_sidecar_for_main_locked("5289A0CD-ACD6-3AF0-82C4-2528928A1C50",
-                                              0x632EBD8ULL, 0x632EB20ULL, &got) == SIDECAR_MATCH_VALID);
-        assert(got.cxa_guard_rva == 0x632EAF0ULL && got.locale_db_rva == 0ULL);
+        assert(g_sidecar_count == 0 && g_offset_count == 3);
         assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
                                               0x6333333ULL, 0x6333300ULL, &got) == SIDECAR_MATCH_MISSING);
         pthread_mutex_unlock(&g_lock);
@@ -4157,29 +4144,28 @@ static void test_sidecar_r5(const char *tmpdir) {
         /* Old main binding no longer in g_offsets -> NO_MAIN */
         assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
                                               0x6333333ULL, 0x6333300ULL, &got) == SIDECAR_MATCH_NO_MAIN);
-        /* Pruning cleans stale/orphan entry cleanly while preserving built-ins */
+        /* Prune only the stale row. */
         assert(prune_orphan_sidecar_locked() == 1);
         assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
                                               0x6333444ULL, 0x6333400ULL, &got) == SIDECAR_MATCH_MISSING);
         pthread_mutex_unlock(&g_lock);
     }
 
-    /* 5. Corrupt / wrong schema / extra col / built-in override / embedded-NUL fail-closed */
+    /* 5. Corrupt / wrong schema / extra column / orphan / embedded NUL */
     {
         const char *bad_sidecar =
             "v2\t33333333-3333-3333-3333-333333333333\t6333444\t6333400\t63333D0\t3D70000\n"
             "v4\t33333333-3333-3333-3333-333333333333\t6333444\t6333400\t63333D0\t3D70000\n"
             "v3\t33333333-3333-3333-3333-333333333333\t6333444\t6333400\t63333D0\t3D70000\tEXTRA\n"
-            "v3\t2457A31A-0036-32BA-AB04-B7F5F5FB60D1\t63616B8\t6361600\t1111111\t2222222\n"
+            "v3\tDISK-ORPHAN\t1100\t1000\t1111\t2222\n"
             "v3\t33333333-3333-3333-3333-333333333333\t0\t6333400\t63333D0\t3D70000\n";
         assert(atomic_write_file_in_dir(cdir, sfile, bad_sidecar, strlen(bad_sidecar), my_uid));
         assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
         pthread_mutex_lock(&g_lock);
         sidecar_offset_entry_t got;
-        /* Built-in Retail sidecar MUST NOT be overridden by disk! */
-        assert(lookup_sidecar_for_main_locked("2457A31A-0036-32BA-AB04-B7F5F5FB60D1",
-                                              0x63616B8ULL, 0x6361600ULL, &got) == SIDECAR_MATCH_VALID);
-        assert(got.cxa_guard_rva == 0x63615D0ULL && got.locale_db_rva == 0x3D68668ULL);
+        assert(g_sidecar_count == 1);
+        assert(lookup_sidecar_for_main_locked("DISK-ORPHAN", 0x1100, 0x1000, &got) == SIDECAR_MATCH_NO_MAIN);
+        assert(prune_orphan_sidecar_locked() == 1 && g_sidecar_count == 0);
         /* All bad rows for 3333... rejected */
         assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
                                               0x6333444ULL, 0x6333400ULL, &got) == SIDECAR_MATCH_MISSING);
@@ -4196,14 +4182,10 @@ static void test_sidecar_r5(const char *tmpdir) {
         pthread_mutex_unlock(&g_lock);
     }
 
-    /* 6. Capacity eviction (64 entries) preserves built-in sidecar records */
+    /* 6. All 64 sidecar slots participate in FIFO eviction. */
     {
         pthread_mutex_lock(&g_lock);
         g_sidecar_count = 0;
-        sidecar_offset_entry_t b0 = { SIDECAR_SCHEMA_VER, "5289A0CD-ACD6-3AF0-82C4-2528928A1C50", 0x632EBD8ULL, 0x632EB20ULL, 0x632EAF0ULL, 0ULL, false, SIDECAR_CLEAR_NONE };
-        sidecar_offset_entry_t b1 = { SIDECAR_SCHEMA_VER, "2457A31A-0036-32BA-AB04-B7F5F5FB60D1", 0x63616B8ULL, 0x6361600ULL, 0x63615D0ULL, 0x3D68668ULL, false, SIDECAR_CLEAR_NONE };
-        assert(add_sidecar_offset_locked(&b0, NULL));
-        assert(add_sidecar_offset_locked(&b1, NULL));
         bool saw_evict = false;
         for (int i = 0; i < MAX_OFFSETS + 5; i++) {
             sidecar_offset_entry_t e;
@@ -4219,8 +4201,8 @@ static void test_sidecar_r5(const char *tmpdir) {
         }
         assert(saw_evict);
         assert(g_sidecar_count == MAX_OFFSETS);
-        assert(strcmp(g_sidecar_offsets[0].uuid, b0.uuid) == 0);
-        assert(strcmp(g_sidecar_offsets[1].uuid, b1.uuid) == 0);
+        assert(strcmp(g_sidecar_offsets[0].uuid, "AA000000-0000-0000-0000-000000000005") == 0);
+        assert(strcmp(g_sidecar_offsets[MAX_OFFSETS - 1].uuid, "AA000000-0000-0000-0000-000000000044") == 0);
         pthread_mutex_unlock(&g_lock);
     }
 
@@ -4275,7 +4257,7 @@ static void test_sidecar_r5(const char *tmpdir) {
 
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cdir);
     assert(system(cmd) == 0);
-    printf("  [OK] R5/R22 version/content-bound sidecar offsets_v3.tsv: 2/3-col rollback, EIO-preserve, stale/orphan/corrupt/NUL/evict/builtin\n");
+    printf("  [OK] R5/R22 version/content-bound sidecar offsets_v3.tsv: 2/3-col rollback, EIO-preserve, stale/orphan/corrupt/NUL/evict/empty-start\n");
 }
 
 static void test_result_verifier_r6_r13(void) {
@@ -4440,12 +4422,13 @@ static bool pin_revoke_midflight_stub(
     return true;
 }
 
+static const char r4_cached_key[] = "00000000-0000-4000-8000-000000000004";
 static bool stub_r4_verify_true(pid_t pid, uint64_t st) { (void)pid; (void)st; return true; }
 static bool stub_r4_inspect_ok(const char *path, bool scan, cnwow_binary_info_t *out, char *err, size_t cap) {
     (void)path; (void)scan; (void)err; (void)cap;
     memset(out, 0, sizeof(*out));
     out->valid = true;
-    snprintf(out->uuid_str, sizeof(out->uuid_str), "5289A0CD-ACD6-3AF0-82C4-2528928A1C50");
+    snprintf(out->uuid_str, sizeof(out->uuid_str), "%s", r4_cached_key);
     out->data_rva_start = 0x3B00000ULL;
     out->data_rva_end   = 0x6500000ULL;
     return true;
@@ -4518,6 +4501,286 @@ static bool log_ring_contains(const char *needle) {
     return found;
 }
 
+static void test_cache_startup_log(void) {
+    g_log_ring_head = g_log_ring_count = 0;
+    log_cache_startup(0, false, false);
+    assert(log_ring_contains("暂无缓存记录") && log_ring_contains("自动识别"));
+    g_log_ring_head = g_log_ring_count = 0;
+    log_cache_startup(0, true, false);
+    assert(log_ring_contains("缓存读取失败") && !log_ring_contains("暂无缓存记录"));
+    g_log_ring_head = g_log_ring_count = 0;
+    log_cache_startup(0, false, true);
+    assert(log_ring_contains("初始化未保存") && !log_ring_contains("暂无缓存记录"));
+    g_log_ring_head = g_log_ring_count = 0;
+    log_cache_startup(7, false, false);
+    assert(log_ring_contains("已加载 7 条缓存记录"));
+    g_log_ring_head = g_log_ring_count = 0;
+    printf("  [OK] R2 startup log: empty, unreadable, unsaved, populated\n");
+}
+
+/* Exercise the real session, persistence and IPC paths with isolated files and mock clients. */
+enum cache_fault { FAIL_PRIMARY_SAVE, FAIL_EXTRA_SAVE, FAIL_PRIMARY_READ, CACHE_WRITABLE };
+static enum cache_fault cache_fault;
+static int primary_writes, extra_writes;
+
+static bool selective_cache_failure(const char *dir, const char *path, const char *bytes,
+                                    size_t len, uid_t uid) {
+    const char *name = strrchr(path, '/');
+    assert(name != NULL);
+    bool extra = strcmp(name + 1, SIDECAR_FILENAME) == 0;
+    if (extra) extra_writes++;
+    else primary_writes++;
+    if (cache_fault == (extra ? FAIL_EXTRA_SAVE : FAIL_PRIMARY_SAVE)) return false;
+    return atomic_write_file_in_dir(dir, path, bytes, len, uid);
+}
+
+static bool stub_cal_with_extra(pid_t pid, uint64_t start, const cnwow_binary_info_t *bin,
+                                cnwow_calibration_t *out) {
+    if (!stub_c37_calibrate(pid, start, bin, out)) return false;
+    out->guard_rva = 123;
+    return true;
+}
+
+/* The sidecar can be readable even when the primary cannot be loaded. */
+static void test_primary_recovery_sidecar(const char *tmpdir, bool full, bool fail_retry) {
+    const uid_t uid = geteuid();
+    char dir[512], mainfile[600], auxfile[600];
+    snprintf(dir, sizeof(dir), "%s/primary-recovery-%d-%d", tmpdir, full, fail_retry);
+    snprintf(mainfile, sizeof(mainfile), "%s/offsets.tsv", dir);
+    snprintf(auxfile, sizeof(auxfile), "%s/%s", dir, SIDECAR_FILENAME);
+    assert(mkdir(dir, 0700) == 0);
+    char primary[MAX_OFFSETS * 64], extra[MAX_OFFSETS * 64], got[sizeof(extra)];
+    size_t np = 0, ne = 0, ng = 0;
+    int count = full ? MAX_OFFSETS : 1;
+    for (int i = 0; i < count; ++i) {
+        /* The oldest primary row is last in the sidecar. */
+        np += snprintf(primary + np, sizeof(primary) - np, "row%d\t11\t12\n", i);
+        ne += snprintf(extra + ne, sizeof(extra) - ne, "v3\trow%d\t11\t12\t13\t14\n", (i+1)%count);
+    }
+    assert(np < sizeof(primary) && ne < sizeof(extra));
+    assert(atomic_write_file_in_dir(dir, mainfile, primary, np, uid));
+    assert(atomic_write_file_in_dir(dir, auxfile, extra, ne, uid));
+    bool ok = false, accepted = false, conflict = false;
+    assert(load_offsets_at_ex(dir, mainfile, uid, r22_fail_eio_read, &ok) == CACHE_LOAD_FAILED);
+    assert(load_sidecar_at_ex(dir, auxfile, uid, NULL) == CACHE_LOAD_OK);
+    assert(g_offset_count == 0 && g_sidecar_count == count && !g_sidecar_load_degraded);
+    sidecar_offset_entry_t update = { SIDECAR_SCHEMA_VER, "row0", 0x21, 0x22, 0x23, 0, false, 0 };
+    if (full) {
+        strcpy(update.uuid, "row1");
+        update.bound_uncensor_rva = 0x11;
+        update.bound_cvar_ptr_rva = 0x12;
+    }
+    for (int i = 0; i < (full ? 2 : 1); ++i) {
+        if (i) strcpy(update.uuid, "new");
+        assert(!sync_and_persist_offsets_ex(dir, mainfile, uid, r22_fail_eio_read, NULL, true,
+                 update.uuid, update.bound_uncensor_rva, update.bound_cvar_ptr_rva, NULL, NULL));
+        assert(!sync_and_persist_sidecar_at_ex(dir, auxfile, uid, NULL, NULL, &update, &accepted, NULL));
+        assert(accepted && sidecar_dirty_locked());
+    }
+    assert(read_file_bytes(auxfile, got, sizeof(got), &ng) && ng == ne && !memcmp(got, extra, ne));
+    assert(sync_and_persist_offsets_full(dir, mainfile, uid, NULL, NULL, false, NULL, 0, 0,
+                                       NULL, NULL, &conflict) && conflict == !full);
+    if (fail_retry) {
+        assert(!sync_and_persist_sidecar_at_ex(dir, auxfile, uid, r22_fail_eio_read, NULL, NULL, NULL, NULL));
+        assert(read_file_bytes(auxfile, got, sizeof(got), &ng) && ng == ne && !memcmp(got, extra, ne));
+        assert(sidecar_dirty_locked());
+    }
+    assert(sync_and_persist_sidecar_at_ex(dir, auxfile, uid, NULL, NULL, NULL, NULL, NULL));
+    assert(load_offsets_at_ex(dir, mainfile, uid, NULL, &ok) == CACHE_LOAD_OK && ok);
+    assert(load_sidecar_at_ex(dir, auxfile, uid, NULL) == CACHE_LOAD_OK);
+    assert(g_offset_count == count && g_sidecar_count == count && !sidecar_dirty_locked());
+    if (!full) {
+        assert(read_file_bytes(auxfile, got, sizeof(got), &ng) && ng == ne && !memcmp(got, extra, ne));
+    } else {
+        for (int i = 0; i < count; ++i) {
+            char key[40];
+            if (i + 1 == count) strcpy(key, "new");
+            else snprintf(key, sizeof(key), "row%d", i+1);
+            sidecar_offset_entry_t row;
+            assert(!strcmp(g_sidecar_offsets[i].uuid, key));
+            assert(lookup_sidecar_for_main_locked(key, 0x11, 0x12, &row) == SIDECAR_MATCH_VALID);
+            assert(row.cxa_guard_rva == ((i == 0 || i+1 == count) ? 0x23 : 0x13));
+            assert(row.locale_db_rva == (i+1 == count ? 0 : 0x14));
+        }
+    }
+    assert(unlink(mainfile) == 0 && unlink(auxfile) == 0 && rmdir(dir) == 0);
+    printf("  [OK] R2 primary recovery: full=%d secondary read failure=%d, disk contents verified\n",
+           full, fail_retry);
+}
+
+static void test_storage_retry_and_snapshot(const char *tmpdir, bool new_client) {
+    for (int i = FAIL_PRIMARY_SAVE; i <= FAIL_PRIMARY_READ; ++i) {
+        cache_fault = (enum cache_fault)i;
+        char dir[512], mainfile[600], auxfile[600], frames[SNAP_FRAME_MAX_BYTES];
+        const uid_t uid = geteuid();
+        snprintf(dir, sizeof(dir), "%s/storage-%d", tmpdir, i);
+        snprintf(mainfile, sizeof(mainfile), "%s/offsets.tsv", dir);
+        snprintf(auxfile, sizeof(auxfile), "%s/%s", dir, SIDECAR_FILENAME);
+        assert(mkdir(dir, 0700) == 0);
+        bool ok = false;
+        assert(load_offsets_at_ex(dir, mainfile, uid, NULL, &ok) == CACHE_LOAD_MISSING && ok);
+        assert(load_sidecar_at_ex(dir, auxfile, uid, NULL) == CACHE_LOAD_MISSING);
+        assert(g_offset_count == 0 && g_sidecar_count == 0);
+        assert(sync_and_persist_offsets_ex(dir, mainfile, uid, NULL, NULL, true,
+                                           "OLD", 101, 102, NULL, NULL));
+        sidecar_offset_entry_t old = { SIDECAR_SCHEMA_VER, "OLD", 101, 102, 103, 104, false, SIDECAR_CLEAR_NONE };
+        assert(persist_sidecar_at_ex(dir, auxfile, uid, NULL, &old, NULL, NULL));
+
+        char before[4096], after[4096];
+        size_t nb = 0, na = 0;
+        assert(read_file_bytes(auxfile, before, sizeof(before), &nb) && nb > 0);
+        if (cache_fault == FAIL_PRIMARY_READ) {
+            assert(load_offsets_at_ex(dir, mainfile, uid, r22_fail_eio_read, &ok) == CACHE_LOAD_FAILED);
+        }
+        g_c37_cal_mode = 0;
+        primary_writes = extra_writes = 0;
+        g_log_ring_head = g_log_ring_count = 0;
+        g_server_epoch = 456;
+        g_proc_count = 1;
+        memset(g_procs, 0, sizeof(g_procs));
+        g_procs[0].pid = 7500;
+        g_procs[0].start_time_us = 200;
+        g_procs[0].instance_id = 1;
+        g_procs[0].session_gen = 1;
+        g_procs[0].flavor = new_client ? CNWOW_FLAVOR_RETAIL : CNWOW_FLAVOR_FOREVER;
+        g_procs[0].pin_started = true;
+        uncensor_target_ops_t ops = {
+            .verify_instance = stub_r4_verify_true,
+            .inspect_disk = stub_c37_inspect_uncached,
+            .inspect_running = stub_c37_inspect_running,
+            .calibrate_running = stub_cal_with_extra,
+            .pin_target = e2e_pin_target,
+            .cache_read = cache_fault == FAIL_PRIMARY_READ ? r22_fail_eio_read : NULL,
+            .cache_write = selective_cache_failure
+        };
+        run_uncensor_target_with_ops(7500, 200, g_procs[0].flavor, "mock-client", &ops, dir, mainfile, uid);
+        assert(g_procs[0].need_restart);
+        assert(primary_writes == (cache_fault == FAIL_PRIMARY_READ ? 0 : 1));
+        assert(extra_writes == (cache_fault == FAIL_EXTRA_SAVE ? 1 : 0));
+        assert(read_file_bytes(auxfile, after, sizeof(after), &na));
+        assert(nb == na && memcmp(before, after, nb) == 0);
+        assert(log_ring_contains(cache_fault == FAIL_EXTRA_SAVE ? "扩展信息暂未保存" : "缓存写盘失败"));
+        pthread_mutex_lock(&g_lock);
+        assert(build_snapshot_frames_locked(50, frames, sizeof(frames)) > 0);
+        assert(sidecar_dirty_locked());
+        assert(strstr(frames, "\textra_pending=1\t") != NULL);
+        assert((strstr(frames, "\tpersisted=1\t") != NULL) == (cache_fault == FAIL_EXTRA_SAVE));
+        assert(strstr(frames, g_procs[0].cal_record.uuid) == NULL);
+        pthread_mutex_unlock(&g_lock);
+
+        /* Cover both a warm retry and an unrelated new client with no optional
+         * fields. Neither save may change the first window's restart status. */
+        ops.cache_read = NULL;
+        cache_fault = CACHE_WRITABLE;
+        primary_writes = extra_writes = 0;
+        if (new_client) {
+            ops.inspect_disk = stub_r4_inspect_ok;
+            ops.inspect_running = stub_r4_inspect_running_ok;
+            ops.calibrate_running = stub_c37_calibrate;
+        }
+        g_proc_count = 2;
+        g_procs[1].pid = 7501;
+        g_procs[1].start_time_us = 201;
+        g_procs[1].instance_id = 2;
+        g_procs[1].session_gen = 1;
+        g_procs[1].flavor = CNWOW_FLAVOR_FOREVER;
+        g_procs[1].pin_started = true;
+        int prior_calls = g_e2e_cal.pin_calls;
+        run_uncensor_target_with_ops(7501, 201, CNWOW_FLAVOR_FOREVER, "mock-client", &ops, dir, mainfile, uid);
+        assert(g_e2e_cal.pin_calls == prior_calls + (new_client ? 0 : 1));
+        if (new_client) {
+            assert(g_procs[1].need_restart && !g_procs[1].cal_record.cxa_guard_rva &&
+                   !g_procs[1].cal_record.locale_db_rva);
+            assert(g_offset_count == 3);
+        }
+        assert(extra_writes == 1);
+        pthread_mutex_lock(&g_lock);
+        assert(!g_cache_dirty && !g_cache_load_degraded && !sidecar_dirty_locked());
+        assert(build_snapshot_frames_locked(51, frames, sizeof(frames)) > 0);
+        assert(strstr(frames, new_client
+            ? "id=1\tflavor=retail\tstate=need_restart\trestart=1\treason=new_build_calibrated\tpersisted=1\t"
+            : "id=1\tflavor=forever\tstate=need_restart\trestart=1\treason=new_build_calibrated\tpersisted=1\t"));
+        assert(!strstr(frames, "extra_pending="));
+        pthread_mutex_unlock(&g_lock);
+
+        /* Re-read from disk, and reject a different binding with the same key. */
+        assert(load_offsets_at_ex(dir, mainfile, uid, NULL, &ok) == CACHE_LOAD_OK && ok);
+        assert(load_sidecar_at_ex(dir, auxfile, uid, NULL) == CACHE_LOAD_OK);
+        pthread_mutex_lock(&g_lock);
+        bool pending = true;
+        assert(calibration_saved_locked(&old, &pending) && !pending);
+        sidecar_offset_entry_t expected = g_procs[0].cal_record;
+        assert(calibration_saved_locked(&expected, &pending) && !pending);
+        if (new_client) assert(calibration_saved_locked(&g_procs[1].cal_record, &pending) && !pending);
+        expected.bound_uncensor_rva++;
+        assert(!calibration_saved_locked(&expected, &pending));
+        g_proc_count = 0;
+        pthread_mutex_unlock(&g_lock);
+        assert(unlink(mainfile) == 0 && unlink(auxfile) == 0 && rmdir(dir) == 0);
+    }
+    printf("  [OK] storage: primary and extra save failures, unreadable primary, byte preservation, retry and live snapshot (%s)\n",
+           new_client ? "new client, no extra fields" : "warm client");
+}
+
+/* A background save can also flush a different window's pending row. No
+ * polling, heartbeat, game process or real background service is involved. */
+static void test_background_save_notice(const char *tmpdir) {
+    char dir[512], mainfile[600], auxfile[600], frame[SNAP_FRAME_MAX_BYTES];
+    const uid_t uid = geteuid();
+    snprintf(dir, sizeof(dir), "%s/background-save", tmpdir);
+    snprintf(mainfile, sizeof(mainfile), "%s/offsets.tsv", dir);
+    snprintf(auxfile, sizeof(auxfile), "%s/%s", dir, SIDECAR_FILENAME);
+    assert(mkdir(dir, 0700) == 0);
+    bool ok = false, accepted = false;
+    assert(load_offsets_at_ex(dir, mainfile, uid, NULL, &ok) == CACHE_LOAD_MISSING && ok);
+    assert(load_sidecar_at_ex(dir, auxfile, uid, NULL) == CACHE_LOAD_MISSING);
+    sidecar_offset_entry_t first = { SIDECAR_SCHEMA_VER, "first", 11, 12, 13, 0, false, 0 };
+    sidecar_offset_entry_t second = { SIDECAR_SCHEMA_VER, "second", 21, 22, 0, 24, false, 0 };
+    assert(sync_and_persist_offsets_ex(dir, mainfile, uid, NULL, NULL, true, "first", 11, 12, NULL, NULL));
+    assert(sync_and_persist_offsets_ex(dir, mainfile, uid, NULL, NULL, true, "second", 21, 22, NULL, NULL));
+    cache_fault = FAIL_EXTRA_SAVE;
+    assert(!persist_sidecar_at_ex(dir, auxfile, uid, selective_cache_failure, &first, &accepted, NULL));
+    assert(accepted && sidecar_dirty_locked());
+    int sp[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    assert(g_client_count == 0 && g_proc_count == 0);
+    g_client_count = g_proc_count = 1;
+    g_clients[0] = (client_slot_t){ .fd = sp[0], .negotiated_proto = 2, .caps_inst_v1 = true };
+    memset(&g_procs[0], 0, sizeof(g_procs[0]));
+    g_procs[0].pid = 7502;
+    g_procs[0].instance_id = 1;
+    g_procs[0].flavor = CNWOW_FLAVOR_FOREVER;
+    g_procs[0].need_restart = true;
+    g_procs[0].restart_reason = RESTART_REASON_NEW_BUILD_CALIBRATED;
+    g_procs[0].cal_record = first;
+    pthread_mutex_lock(&g_lock);
+    assert(build_snapshot_frames_locked(88, frame, sizeof(frame)) > 0 && strstr(frame, "extra_pending=1"));
+    uint64_t seq = g_snapshot_seq;
+    pthread_mutex_unlock(&g_lock);
+    second.bound_cvar_ptr_rva++;
+    assert(!save_background_sidecar(dir, auxfile, uid, &second, &accepted) && !accepted);
+    assert(g_snapshot_seq == seq && sidecar_dirty_locked());
+    second.bound_cvar_ptr_rva--;
+    assert(save_background_sidecar(dir, auxfile, uid, &second, &accepted) && accepted);
+    assert(g_snapshot_seq == seq + 1 && !sidecar_dirty_locked());
+    size_t used = 0;
+    do {
+        ssize_t got = recv(sp[1], frame + used, sizeof(frame) - used - 1, MSG_DONTWAIT);
+        if (got < 0 && errno == EINTR) continue;
+        assert(got > 0);
+        used += (size_t)got;
+        frame[used] = 0;
+    } while (!used || !strstr(frame, "SNAP_END"));
+    assert(strstr(frame, "SNAP_END") && strstr(frame, "state=need_restart") &&
+           strstr(frame, "persisted=1") && !strstr(frame, "extra_pending="));
+    g_client_count = g_proc_count = 0;
+    cache_fault = CACHE_WRITABLE;
+    close(sp[0]);
+    close(sp[1]);
+    assert(unlink(mainfile) == 0 && unlink(auxfile) == 0 && rmdir(dir) == 0);
+    printf("  [OK] R2 background save: one immediate snapshot, no false success on rejection\n");
+}
+
 static void test_session_revocation_and_r12_attribution(const char *tmpdir) {
     char cdir[512], mfile[600], cmd[700];
     uid_t my_uid = geteuid();
@@ -4527,6 +4790,11 @@ static void test_session_revocation_and_r12_attribution(const char *tmpdir) {
     assert(system(cmd) == 0);
     bool save_ok = false;
     assert(load_offsets_at_ex(cdir, mfile, my_uid, NULL, &save_ok) == CACHE_LOAD_MISSING);
+
+    /* This case exercises a warm cache. Supply an explicit test-only record. */
+    assert(save_ok && g_offset_count == 0);
+    assert(sync_and_persist_offsets_ex(cdir, mfile, my_uid, NULL, NULL, true,
+                                       r4_cached_key, 0x1100, 0x1108, NULL, NULL));
 
     /* 1. Dual Forever instances: revoking A mid-pin discards A's stale callback and leaves B untouched! */
     pthread_mutex_lock(&g_lock);
@@ -4666,7 +4934,7 @@ static void test_session_revocation_and_r12_attribution(const char *tmpdir) {
             assert(g_c37_cache_writes == 0 && !in_cache && g_proc_count == 0);
         }
         pthread_mutex_unlock(&g_lock);
-        bool saw_success_log = log_ring_contains("新版本校准成功");
+        bool saw_success_log = log_ring_contains("游戏版本识别完成");
         assert(mode == 0 ? saw_success_log : !saw_success_log);
         snprintf(c37cmd, sizeof(c37cmd), "rm -rf '%s'", c37dir);
         assert(system(c37cmd) == 0);
@@ -4720,7 +4988,7 @@ static void test_session_revocation_and_r12_attribution(const char *tmpdir) {
         assert(g_c37_cache_writes == 0 && !in_cache && seed_recovered);
         assert(g_procs[0].session_revoked && !g_procs[0].need_restart && g_procs[0].first_effect == FIRST_EFFECT_FAILED);
         pthread_mutex_unlock(&g_lock);
-        assert(!log_ring_contains("新版本校准成功"));
+        assert(!log_ring_contains("游戏版本识别完成"));
         assert(!log_ring_contains("校准记录未能写入偏移缓存"));
         snprintf(c45cmd, sizeof(c45cmd), "rm -rf '%s'", c45dir);
         assert(system(c45cmd) == 0);
@@ -4797,7 +5065,13 @@ static void test_protocol_v2_snapshots_and_slow_reader(void) {
     g_procs[2].need_restart = true;
     g_procs[2].restart_reason = RESTART_REASON_NEW_BUILD_CALIBRATED;
     g_procs[2].first_effect = FIRST_EFFECT_UNKNOWN;
-    g_procs[2].cal_persisted = true;
+    g_offset_count = 0;
+    assert(add_offset_locked("MOCK-SAVED", 41, 42, NULL));
+    g_offsets[0].saved = true;
+    g_procs[2].cal_record = (sidecar_offset_entry_t){
+        .schema_ver = SIDECAR_SCHEMA_VER, .uuid = "MOCK-SAVED",
+        .bound_uncensor_rva = 41, .bound_cvar_ptr_rva = 42
+    };
 
     char snap[SNAP_FRAME_MAX_BYTES];
     size_t slen = build_snapshot_frames_locked(7, snap, sizeof(snap));
@@ -5616,8 +5890,8 @@ static void test_r46_sidecar_field_merge_recovery(const char *tmpdir) {
 
     /* 1. Seed main binding (U1, 0x101, 0x102) and sidecar (guard=0x103, locale=0x104) on disk */
     pthread_mutex_lock(&g_lock);
-    g_offset_count = BUILTIN_OFFSETS;
-    g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+    g_offset_count = 0;
+    g_sidecar_count = 0;
     g_cache_load_degraded = false;
     g_sidecar_load_degraded = false;
     pthread_mutex_unlock(&g_lock);
@@ -5636,7 +5910,7 @@ static void test_r46_sidecar_field_merge_recovery(const char *tmpdir) {
 
     /* 2. Simulate startup EIO on sidecar load -> memory lacks U1, g_sidecar_load_degraded=true */
     pthread_mutex_lock(&g_lock);
-    g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+    g_sidecar_count = 0;
     g_sidecar_load_degraded = false;
     pthread_mutex_unlock(&g_lock);
     assert(load_sidecar_at_ex(cdir, sfile, my_uid, r46_mock_read_eio) == CACHE_LOAD_FAILED);
@@ -5655,7 +5929,7 @@ static void test_r46_sidecar_field_merge_recovery(const char *tmpdir) {
 
     /* Reload from disk from scratch to verify persisted file has BOTH guard=0x103 and locale=0x106 */
     pthread_mutex_lock(&g_lock);
-    g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+    g_sidecar_count = 0;
     g_sidecar_load_degraded = false;
     pthread_mutex_unlock(&g_lock);
     assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
@@ -5683,7 +5957,7 @@ static void test_r46_sidecar_field_merge_recovery(const char *tmpdir) {
         assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &init_sc, &acc, &ev) && acc);
         /* Enter degraded EIO state */
         pthread_mutex_lock(&g_lock);
-        g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+        g_sidecar_count = 0;
         g_sidecar_load_degraded = false;
         pthread_mutex_unlock(&g_lock);
         assert(load_sidecar_at_ex(cdir, sfile, my_uid, r46_mock_read_eio) == CACHE_LOAD_FAILED);
@@ -5706,7 +5980,7 @@ static void test_r46_sidecar_field_merge_recovery(const char *tmpdir) {
 
         /* Reload from disk from scratch to prove 0x103 did NOT resurrect */
         pthread_mutex_lock(&g_lock);
-        g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+        g_sidecar_count = 0;
         g_sidecar_load_degraded = false;
         pthread_mutex_unlock(&g_lock);
         assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
@@ -5718,7 +5992,7 @@ static void test_r46_sidecar_field_merge_recovery(const char *tmpdir) {
         /* Re-setting a non-zero value during EIO after clear cancels clear intent and persists new value */
         assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &init_sc, &acc, &ev) && acc);
         pthread_mutex_lock(&g_lock);
-        g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+        g_sidecar_count = 0;
         g_sidecar_load_degraded = false;
         pthread_mutex_unlock(&g_lock);
         assert(load_sidecar_at_ex(cdir, sfile, my_uid, r46_mock_read_eio) == CACHE_LOAD_FAILED);
@@ -5730,7 +6004,7 @@ static void test_r46_sidecar_field_merge_recovery(const char *tmpdir) {
         assert(!sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, r46_mock_read_eio, NULL, &eio_set, &acc, &ev) && acc);
         assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &eio_set, &acc, &ev) && acc);
         pthread_mutex_lock(&g_lock);
-        g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+        g_sidecar_count = 0;
         g_sidecar_load_degraded = false;
         pthread_mutex_unlock(&g_lock);
         assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
@@ -5764,8 +6038,8 @@ static void test_r46_sidecar_field_merge_recovery(const char *tmpdir) {
 
     /* Restore clean cache tables */
     pthread_mutex_lock(&g_lock);
-    g_offset_count = BUILTIN_OFFSETS;
-    g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+    g_offset_count = 0;
+    g_sidecar_count = 0;
     g_cache_load_degraded = false;
     g_sidecar_load_degraded = false;
     pthread_mutex_unlock(&g_lock);
@@ -5813,6 +6087,14 @@ int main(int argc, char **argv) {
     test_calibration_e2e_retry_and_cache(argv[1]);
     test_04c_submit_rejection_vs_write_error(argv[1]);
     test_concurrent_calibration_and_recovery_flush(argv[1]);
+    test_cache_startup_log();
+    test_primary_recovery_sidecar(argv[1], false, false);
+    test_primary_recovery_sidecar(argv[1], false, true);
+    test_primary_recovery_sidecar(argv[1], true, false);
+    test_primary_recovery_sidecar(argv[1], true, true);
+    test_storage_retry_and_snapshot(argv[1], false);
+    test_storage_retry_and_snapshot(argv[1], true);
+    test_background_save_notice(argv[1]);
     test_watcher_boot_snapshot_retry();
     test_watcher_transient_pidpath_and_lifecycle();
     test_instance_lock(argv[1], argv[2]);

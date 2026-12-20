@@ -21,12 +21,10 @@
 #define SIDECAR_FILENAME           "offsets_v3.tsv"
 #define SIDECAR_FILE               "/Library/Application Support/CN-WoW Patcher/offsets_v3.tsv"
 #define SIDECAR_SCHEMA_VER         3u
-#define BUILTIN_SIDECAR_OFFSETS    2
 
 #define MAX_CLIENTS                8
 #define MAX_PROCS                  16
 #define MAX_OFFSETS                64
-#define BUILTIN_OFFSETS            4
 #define LOG_RING_CAP               50
 #define LOG_ENTRY_CAP              560
 #define CLIENT_INBUF_CAP           1024
@@ -66,6 +64,7 @@ typedef struct {
     char uuid[40];
     uint64_t uncensor_rva;
     uint64_t cvar_ptr_rva;
+    bool saved;  /* In memory only. Read from disk, or included in a successful save. */
 } offset_entry_t;
 
 typedef struct {
@@ -75,7 +74,7 @@ typedef struct {
     uint64_t bound_cvar_ptr_rva;
     uint64_t cxa_guard_rva;
     uint64_t locale_db_rva;
-    bool dirty_in_mem;         /* R22: accepted in memory during degraded EIO load; wins over stale disk on recovery merge */
+    bool dirty_in_mem;         /* R22: accepted in memory; clear only after an actual disk save */
     uint32_t dirty_clear_mask; /* R53: explicit field-clear intent pending disk recovery */
 } sidecar_offset_entry_t;
 
@@ -200,7 +199,7 @@ typedef struct {
     bool need_restart;
     restart_reason_t restart_reason;
     first_effect_state_t first_effect;
-    bool cal_persisted;         /* R3/R12: distinguishes in-memory accept vs disk persistence */
+    sidecar_offset_entry_t cal_record;  /* Expected main binding and optional fields. Never sent over IPC. */
     bool paused_launch;         /* launched while anti-censorship was paused */
     bool non_cn_skipped;        /* portal != CN: non-CN servers are uncensored & unblocked natively */
     bool region_unknown;        /* Config.wtf missing or no valid portal: fail-closed skip */
@@ -356,6 +355,7 @@ extern bool g_fast_gear;
 extern time_t g_wake_until;
 
 bool helper_is_running(void);
+void log_cache_startup(int count, bool read_failed, bool init_pending);
 void helper_request_stop(void);
 uint64_t wall_now_us(void);
 uint64_t helper_monotonic_ms(void);
@@ -500,6 +500,8 @@ cache_load_status_t read_sidecar_stage_from_dir(
 );
 bool add_sidecar_offset_locked(const sidecar_offset_entry_t *entry, bool *out_evicted);
 int prune_orphan_sidecar_locked(void);
+bool calibration_saved_locked(const sidecar_offset_entry_t *expected, bool *extra_pending);
+bool sidecar_dirty_locked(void);
 sidecar_match_status_t lookup_sidecar_for_main_locked(
     const char *uuid,
     uint64_t main_uncensor_rva,
@@ -615,6 +617,8 @@ void retail_format_give_up_log(
     char *buf,
     size_t cap
 );
+bool save_background_sidecar(const char *dir, const char *path, uid_t uid,
+                             const sidecar_offset_entry_t *record, bool *accepted);
 void *retail_thread(void *arg);
 
 /* ---- Process Watcher API Owned by helper/proc_watcher.c ---- */

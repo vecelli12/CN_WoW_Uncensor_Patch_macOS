@@ -42,7 +42,7 @@ final class PatcherViewModel: ObservableObject {
     @Published var statusText = "等待后台服务启动…"
     @Published var statusTone: StatusTone = .orange
     @Published var statusPulse = false
-    @Published var hintText = "安装后台服务后点击上方「打开战网」，从战网正常进入游戏"
+    @Published var hintText = "完成后台服务安装后，点击「打开战网」，首次识别后请按提示重开游戏"
     @Published var hintTone: HintTone = .muted
     @Published var showPermActions = false
     @Published var externalWoWVolumes: [String] = []
@@ -300,15 +300,15 @@ final class PatcherViewModel: ObservableObject {
             case "need_restart":
                 badge = "需重启"
                 tone = .orange
-                detailParts.append(StatusFormatter.restartDetailText(reason: inst.restartReason, persisted: inst.persisted))
+                detailParts.append(StatusFormatter.restartDetailText(reason: inst.restartReason, persisted: inst.persisted, extraCachePending: inst.extraCachePending))
                 if inst.restartReason == "new_build_calibrated" {
-                    extraBadge = inst.persisted ? "已缓存" : "未落盘"
-                    extraTone = inst.persisted ? .green : .orange
+                    extraBadge = !inst.persisted ? "未保存" : (inst.extraCachePending ? "部分保存" : "已保存")
+                    extraTone = inst.persisted && !inst.extraCachePending ? .green : .orange
                 }
             case "calibrating":
-                badge = "校准中"
+                badge = "识别中"
                 tone = .orange
-                detailParts.append("发现新版本，正在自动校准偏移…")
+                detailParts.append("正在识别当前游戏版本，请稍候…")
             case "pinning":
                 badge = "锁定中"
                 tone = .orange
@@ -1032,11 +1032,12 @@ struct LogWindowView: View {
         return sourceEntries.filter { $0.text.localizedCaseInsensitiveContains(q) }
     }
 
-    private func colorForLine(_ line: String) -> Color {
+    static func colorForLine(_ line: String) -> Color {
         if line.contains("[错误]") || line.contains("失败") || line.contains("拒绝") {
             return Color(red: 0xF8/255.0, green: 0x8B/255.0, blue: 0x8B/255.0)
         }
-        if line.contains("[警告]") || line.contains("权限") || line.contains("需重启") || line.contains("未落盘") {
+        if line.contains("[警告]") || line.contains("权限") || line.contains("需重启") ||
+            line.contains("未落盘") || line.contains("未保存") || line.contains("部分保存") {
             return Color(red: 0xF6/255.0, green: 0xB2/255.0, blue: 0x6B/255.0)
         }
         if line.contains("已验证") || line.contains("已生效") || line.contains("握手校验通过") || line.contains("锁定成功") {
@@ -1126,7 +1127,7 @@ struct LogWindowView: View {
                         ForEach(filteredEntries) { entry in
                             Text(entry.text)
                                 .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundColor(colorForLine(entry.text))
+                                .foregroundColor(Self.colorForLine(entry.text))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .textSelection(.enabled)
                                 .id(entry.id)

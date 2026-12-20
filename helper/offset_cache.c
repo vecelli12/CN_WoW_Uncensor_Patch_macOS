@@ -200,22 +200,21 @@ bool add_offset_locked(const char *uuid, uint64_t uncensor_rva, uint64_t cvar_pt
                 if (g_offsets[i].cvar_ptr_rva != 0 && g_offsets[i].cvar_ptr_rva != cvar_ptr_rva) {
                     return false; /* auxiliary cvar_ptr_rva conflict: preserve original record and reject */
                 }
+                if (!g_offsets[i].cvar_ptr_rva) g_offsets[i].saved = false;
                 g_offsets[i].cvar_ptr_rva = cvar_ptr_rva;
             }
             return true;
         }
     }
     if (g_offset_count >= MAX_OFFSETS) {
-        /* Evict oldest dynamic entry while preserving built-in entries [0..BUILTIN_OFFSETS-1] */
-        if (BUILTIN_OFFSETS >= MAX_OFFSETS) return false;
-        memmove(&g_offsets[BUILTIN_OFFSETS], &g_offsets[BUILTIN_OFFSETS + 1],
-                sizeof(g_offsets[0]) * (size_t)(MAX_OFFSETS - BUILTIN_OFFSETS - 1));
+        memmove(g_offsets, g_offsets + 1, sizeof(g_offsets[0]) * (MAX_OFFSETS - 1));
         g_offset_count = MAX_OFFSETS - 1;
         if (out_evicted) *out_evicted = true;
     }
     snprintf(g_offsets[g_offset_count].uuid, sizeof(g_offsets[0].uuid), "%s", uuid);
     g_offsets[g_offset_count].uncensor_rva = uncensor_rva;
     g_offsets[g_offset_count].cvar_ptr_rva = cvar_ptr_rva;
+    g_offsets[g_offset_count].saved = false;
     g_offset_count++;
     return true;
 }
@@ -227,14 +226,6 @@ bool lookup_offset_locked(const char *uuid, uint64_t *out_rva, uint64_t *out_cva
             *out_cvar_ptr = g_offsets[i].cvar_ptr_rva;
             return true;
         }
-    }
-    return false;
-}
-
-static bool is_builtin_offset_uuid_locked(const char *uuid) {
-    int bn = g_offset_count < BUILTIN_OFFSETS ? g_offset_count : BUILTIN_OFFSETS;
-    for (int i = 0; i < bn; i++) {
-        if (strcmp(g_offsets[i].uuid, uuid) == 0) return true;
     }
     return false;
 }
@@ -318,6 +309,7 @@ void parse_offset_line_into_stage(
     snprintf(staged[*inout_count].uuid, sizeof(staged[0].uuid), "%s", uuid);
     staged[*inout_count].uncensor_rva = rva;
     staged[*inout_count].cvar_ptr_rva = cptr;
+    staged[*inout_count].saved = true;
     (*inout_count)++;
 }
 
@@ -505,21 +497,11 @@ bool sync_and_persist_offsets_checked(
     pthread_mutex_lock(&g_lock);
     if (need_disk_reload && g_cache_load_degraded && rst != CACHE_LOAD_FAILED) {
         offset_entry_t session_dyn[MAX_OFFSETS];
-        int nsession = 0;
-        int bn = g_offset_count < BUILTIN_OFFSETS ? g_offset_count : BUILTIN_OFFSETS;
-        for (int i = bn; i < g_offset_count; i++) {
-            session_dyn[nsession++] = g_offsets[i];
-        }
-        g_offset_count = bn;
-        if (rst == CACHE_LOAD_OK) {
-            did_disk_reload_ok = true;
-            for (int i = 0; i < ndisk; i++) {
-                if (!is_builtin_offset_uuid_locked(disk_staged[i].uuid)) {
-                    (void)add_offset_locked(disk_staged[i].uuid, disk_staged[i].uncensor_rva,
-                                            disk_staged[i].cvar_ptr_rva, NULL);
-                }
-            }
-        }
+        int nsession = g_offset_count;
+        memcpy(session_dyn, g_offsets, sizeof(*session_dyn) * (size_t)nsession);
+        did_disk_reload_ok = (rst == CACHE_LOAD_OK);
+        g_offset_count = did_disk_reload_ok ? ndisk : 0;
+        memcpy(g_offsets, disk_staged, sizeof(*g_offsets) * (size_t)g_offset_count);
         /* Two-phase recovery merge against immutable pre-eviction disk_staged[] (04b):
          *  - Pass 1: judge ALL same-UUID conflicts & legacy 2-col complements against disk_staged[]
          *    BEFORE any new session entry can evict the oldest disk entry at capacity (MAX_OFFSETS).
@@ -530,10 +512,6 @@ bool sync_and_persist_offsets_checked(
         bool recovery_changed = false;
 
         for (int i = 0; i < nsession; i++) {
-            if (is_builtin_offset_uuid_locked(session_dyn[i].uuid)) {
-                sess_in_disk[i] = true;
-                continue;
-            }
             if (!did_disk_reload_ok) continue;
             int disk_idx = -1;
             for (int d = 0; d < ndisk; d++) {
@@ -572,7 +550,7 @@ bool sync_and_persist_offsets_checked(
         }
 
         for (int i = 0; i < nsession; i++) {
-            if (sess_in_disk[i] || is_builtin_offset_uuid_locked(session_dyn[i].uuid)) continue;
+            if (sess_in_disk[i]) continue;
             bool ev = false;
             if (add_offset_locked(session_dyn[i].uuid, session_dyn[i].uncensor_rva,
                                   session_dyn[i].cvar_ptr_rva, &ev)) {
@@ -672,6 +650,7 @@ bool sync_and_persist_offsets_checked(
             pthread_mutex_lock(&g_lock);
             g_cache_flushed_epoch = snap_epoch;
             if (g_offset_epoch == snap_epoch) {
+                for (int i = 0; i < g_offset_count; ++i) g_offsets[i].saved = true;
                 g_cache_dirty = false;
             }
             pthread_mutex_unlock(&g_lock);
@@ -765,39 +744,25 @@ cache_load_status_t load_offsets_at_ex(
     int nstaged = 0;
     cache_load_status_t st = read_offsets_stage_from_dir(dir, path, required_uid, read_fn, staged, &nstaged);
 
-    char init_buf[MAX_OFFSETS * 96];
-    size_t init_len = 0;
-    bool need_init_write = false;
-
     pthread_mutex_lock(&g_lock);
     g_offset_count = 0;
     g_cache_load_degraded = false;
     g_cache_dirty = false;
     g_offset_epoch = 0;
     g_cache_flushed_epoch = 0;
-    /* Built-in verified entries (arm64) */
-    (void)add_offset_locked("E95BF3DF-2B77-32EF-A9BB-E6FE867B8D70", 0x6326BD8ULL, 0x6326B20ULL, NULL); /* WoW Forever 1.60.1.71309 */
-    (void)add_offset_locked("5289A0CD-ACD6-3AF0-82C4-2528928A1C50", 0x632EBD8ULL, 0x632EB20ULL, NULL); /* WoW Forever 1.60.1.71346 */
-    (void)add_offset_locked("6EB15B05-7B92-3E76-8213-395F6D31C1EC", 0x63716B8ULL, 0x6371600ULL, NULL); /* WoW Retail  12.1.7.71401 */
-    (void)add_offset_locked("2457A31A-0036-32BA-AB04-B7F5F5FB60D1", 0x63616B8ULL, 0x6361600ULL, NULL); /* WoW Retail  12.1.7.71423 */
-
+    /* Older caches (including previously bundled rows) remain ordinary FIFO data.
+     * Loading never rewrites a user's existing file, even when it contains no entries. */
     if (st == CACHE_LOAD_OK) {
-        for (int i = 0; i < nstaged; i++) {
-            if (!is_builtin_offset_uuid_locked(staged[i].uuid)) {
-                (void)add_offset_locked(staged[i].uuid, staged[i].uncensor_rva, staged[i].cvar_ptr_rva, NULL);
-            }
-        }
-    } else if (st == CACHE_LOAD_MISSING) {
-        init_len = format_offsets_tsv_locked(init_buf, sizeof(init_buf));
-        need_init_write = (init_len != (size_t)-1);
-    } else {
+        memcpy(g_offsets, staged, sizeof(*staged) * (size_t)nstaged);
+        g_offset_count = nstaged;
+    } else if (st == CACHE_LOAD_FAILED) {
         g_cache_load_degraded = true;
     }
     pthread_mutex_unlock(&g_lock);
 
     bool save_ok = true;
     if (st == CACHE_LOAD_MISSING) {
-        save_ok = need_init_write && atomic_write_file_in_dir(dir, path, init_buf, init_len, required_uid);
+        save_ok = atomic_write_file_in_dir(dir, path, "", 0, required_uid);
         if (!save_ok) {
             pthread_mutex_lock(&g_lock);
             g_cache_dirty = true;
@@ -838,18 +803,8 @@ void load_offsets(void) {
  *   - Main offsets.tsv stays strictly 3-column v2.4.7-compatible for rollback safety.
  *   - Sidecar records are valid ONLY when schema_ver == SIDECAR_SCHEMA_VER AND the main
  *     table contains the exact same (uuid, bound_uncensor_rva, bound_cvar_ptr_rva).
- *   - Built-in sidecar records (indices [0..BUILTIN_SIDECAR_OFFSETS)) can never be
- *     overwritten or evicted by disk data.
+ *   - All slots are local FIFO records, with no reserved prefix.
  */
-static bool is_builtin_sidecar_uuid_locked(const char *uuid) {
-    if (!uuid) return false;
-    int lim = (g_sidecar_count < BUILTIN_SIDECAR_OFFSETS) ? g_sidecar_count : BUILTIN_SIDECAR_OFFSETS;
-    for (int i = 0; i < lim; i++) {
-        if (strcmp(g_sidecar_offsets[i].uuid, uuid) == 0) return true;
-    }
-    return false;
-}
-
 static bool main_has_exact_binding_locked(const char *uuid, uint64_t urva, uint64_t cptr) {
     if (!uuid || !uuid[0] || urva == 0) return false;
     for (int i = 0; i < g_offset_count; i++) {
@@ -1015,25 +970,30 @@ bool add_sidecar_offset_locked(const sidecar_offset_entry_t *entry, bool *out_ev
     }
     for (int i = 0; i < g_sidecar_count; i++) {
         if (strcmp(g_sidecar_offsets[i].uuid, entry->uuid) == 0) {
-            /* Built-in sidecar records can never be altered or overridden */
-            if (i < BUILTIN_SIDECAR_OFFSETS) {
-                return (g_sidecar_offsets[i].bound_uncensor_rva == entry->bound_uncensor_rva &&
-                        g_sidecar_offsets[i].bound_cvar_ptr_rva == entry->bound_cvar_ptr_rva &&
-                        g_sidecar_offsets[i].cxa_guard_rva == entry->cxa_guard_rva &&
-                        g_sidecar_offsets[i].locale_db_rva == entry->locale_db_rva);
-            }
-            /* Dynamic entry: replace when re-binding to current main entry */
+            /* Replace a local record when re-binding to the current main entry. */
             g_sidecar_offsets[i] = *entry;
             return true;
         }
     }
     if (g_sidecar_count >= MAX_OFFSETS) {
-        int evict_idx = BUILTIN_SIDECAR_OFFSETS;
-        if (evict_idx >= g_sidecar_count) return false;
-        memmove(&g_sidecar_offsets[evict_idx],
-                &g_sidecar_offsets[evict_idx + 1],
-                sizeof(g_sidecar_offsets[0]) * (size_t)(g_sidecar_count - evict_idx - 1));
-        g_sidecar_count--;
+        /* During a deferred save the two tables can have different FIFO orders.
+         * Make room from unbound rows before dropping a still-valid pending edit.
+         * Clean rows displaced during a provisional load are recovered from disk. */
+        int victim = 0;
+        if (entry->dirty_in_mem && (g_cache_load_degraded || g_cache_dirty || g_sidecar_load_degraded)) {
+            for (int i = 0; i < g_sidecar_count; ++i) {
+                const sidecar_offset_entry_t *row = &g_sidecar_offsets[i];
+                if (!main_has_exact_binding_locked(row->uuid, row->bound_uncensor_rva, row->bound_cvar_ptr_rva)) {
+                    victim = i;
+                    break;
+                }
+            }
+        }
+        if (victim < MAX_OFFSETS - 1) {
+            memmove(g_sidecar_offsets + victim, g_sidecar_offsets + victim + 1,
+                    sizeof(g_sidecar_offsets[0]) * (size_t)(MAX_OFFSETS - victim - 1));
+        }
+        g_sidecar_count = MAX_OFFSETS - 1;
         if (out_evicted) *out_evicted = true;
     }
     g_sidecar_offsets[g_sidecar_count++] = *entry;
@@ -1044,10 +1004,9 @@ int prune_orphan_sidecar_locked(void) {
     int removed = 0;
     int w = 0;
     for (int i = 0; i < g_sidecar_count; i++) {
-        bool keep = (i < BUILTIN_SIDECAR_OFFSETS) ||
-                    main_has_exact_binding_locked(g_sidecar_offsets[i].uuid,
-                                                  g_sidecar_offsets[i].bound_uncensor_rva,
-                                                  g_sidecar_offsets[i].bound_cvar_ptr_rva);
+        bool keep = main_has_exact_binding_locked(g_sidecar_offsets[i].uuid,
+                                                   g_sidecar_offsets[i].bound_uncensor_rva,
+                                                   g_sidecar_offsets[i].bound_cvar_ptr_rva);
         if (keep) {
             if (w != i) g_sidecar_offsets[w] = g_sidecar_offsets[i];
             w++;
@@ -1084,6 +1043,36 @@ sidecar_match_status_t lookup_sidecar_for_main_locked(
     return SIDECAR_MATCH_MISSING;
 }
 
+/* Called under g_lock while forming a snapshot. A later save by another
+ * window can change the result; never infer persistence from UUID alone. */
+bool calibration_saved_locked(const sidecar_offset_entry_t *expected, bool *extra_pending) {
+    *extra_pending = false;
+    if (!expected->uuid[0]) return false;
+    for (int i = 0; i < g_offset_count; ++i) {
+        const offset_entry_t *row = &g_offsets[i];
+        if (strcmp(row->uuid, expected->uuid) != 0) continue;
+        if (row->uncensor_rva != expected->bound_uncensor_rva ||
+            row->cvar_ptr_rva != expected->bound_cvar_ptr_rva) return false;
+        if (expected->cxa_guard_rva || expected->locale_db_rva) {
+            sidecar_offset_entry_t extra;
+            *extra_pending = lookup_sidecar_for_main_locked(row->uuid, row->uncensor_rva,
+                row->cvar_ptr_rva, &extra) != SIDECAR_MATCH_VALID ||
+                extra.dirty_in_mem ||
+                (expected->cxa_guard_rva && expected->cxa_guard_rva != extra.cxa_guard_rva) ||
+                (expected->locale_db_rva && expected->locale_db_rva != extra.locale_db_rva);
+        }
+        return row->saved;
+    }
+    return false;
+}
+
+bool sidecar_dirty_locked(void) {
+    for (int i = 0; i < g_sidecar_count; ++i) {
+        if (g_sidecar_offsets[i].dirty_in_mem) return true;
+    }
+    return false;
+}
+
 static size_t format_sidecar_tsv_locked(char *buf, size_t cap) {
     size_t pos = 0;
     for (int i = 0; i < g_sidecar_count; i++) {
@@ -1101,32 +1090,6 @@ static size_t format_sidecar_tsv_locked(char *buf, size_t cap) {
     return pos;
 }
 
-static void load_builtin_sidecar_locked(void) {
-    g_sidecar_count = 0;
-    sidecar_offset_entry_t b_forever = {
-        SIDECAR_SCHEMA_VER, "5289A0CD-ACD6-3AF0-82C4-2528928A1C50",
-        0x632EBD8ULL, 0x632EB20ULL, 0x632EAF0ULL, 0ULL, false, SIDECAR_CLEAR_NONE
-    };
-    sidecar_offset_entry_t b_retail = {
-        SIDECAR_SCHEMA_VER, "2457A31A-0036-32BA-AB04-B7F5F5FB60D1",
-        0x63616B8ULL, 0x6361600ULL, 0x63615D0ULL, 0x3D68668ULL, false, SIDECAR_CLEAR_NONE
-    };
-    (void)add_sidecar_offset_locked(&b_forever, NULL);
-    (void)add_sidecar_offset_locked(&b_retail, NULL);
-}
-
-static bool has_dirty_in_mem_sidecar_locked(const char *uuid) {
-    for (int i = BUILTIN_SIDECAR_OFFSETS; i < g_sidecar_count; i++) {
-        if (strcmp(g_sidecar_offsets[i].uuid, uuid) == 0) {
-            return g_sidecar_offsets[i].dirty_in_mem &&
-                   main_has_exact_binding_locked(g_sidecar_offsets[i].uuid,
-                                                 g_sidecar_offsets[i].bound_uncensor_rva,
-                                                 g_sidecar_offsets[i].bound_cvar_ptr_rva);
-        }
-    }
-    return false;
-}
-
 cache_load_status_t load_sidecar_at_ex(
     const char *dir,
     const char *path,
@@ -1141,10 +1104,9 @@ cache_load_status_t load_sidecar_at_ex(
 
     pthread_mutex_lock(&g_lock);
     g_sidecar_load_degraded = (st == CACHE_LOAD_FAILED);
-    load_builtin_sidecar_locked();
+    g_sidecar_count = 0;
     if (st == CACHE_LOAD_OK) {
         for (int i = 0; i < nstaged; i++) {
-            if (is_builtin_sidecar_uuid_locked(staged[i].uuid)) continue;
             /* Keep all valid-schema disk entries in table so lookup_sidecar_for_main_locked
              * can distinguish SIDECAR_MATCH_STALE vs SIDECAR_MATCH_MISSING; orphans are pruned on persist. */
             (void)add_sidecar_offset_locked(&staged[i], NULL);
@@ -1154,6 +1116,50 @@ cache_load_status_t load_sidecar_at_ex(
 
     cache_io_release();
     return st;
+}
+
+/* Shared by new edits and by replay after a failed read. Preserve optional fields
+ * only across an exact binding, unless the caller explicitly cleared them. */
+static bool merge_sidecar_update_locked(const sidecar_offset_entry_t *update,
+                                        uint32_t clear_mask, bool *evicted) {
+    if (update->schema_ver != SIDECAR_SCHEMA_VER ||
+        !main_has_exact_binding_locked(update->uuid, update->bound_uncensor_rva,
+                                       update->bound_cvar_ptr_rva)) return false;
+    sidecar_offset_entry_t row = *update;
+    sidecar_offset_entry_t prev;
+    if (lookup_sidecar_for_main_locked(row.uuid, row.bound_uncensor_rva,
+                                       row.bound_cvar_ptr_rva, &prev) == SIDECAR_MATCH_VALID) {
+        if (!row.cxa_guard_rva && !(clear_mask & SIDECAR_CLEAR_CXA_GUARD))
+            row.cxa_guard_rva = prev.cxa_guard_rva;
+        if (!row.locale_db_rva && !(clear_mask & SIDECAR_CLEAR_LOCALE_DB))
+            row.locale_db_rva = prev.locale_db_rva;
+        clear_mask |= prev.dirty_clear_mask;
+    }
+    if (row.cxa_guard_rva) clear_mask &= ~SIDECAR_CLEAR_CXA_GUARD;
+    if (row.locale_db_rva) clear_mask &= ~SIDECAR_CLEAR_LOCALE_DB;
+    row.dirty_clear_mask = clear_mask;
+    row.dirty_in_mem = true;
+    return add_sidecar_offset_locked(&row, evicted);
+}
+
+/* Rebuild in disk order, then replay only edits compatible with the recovered
+ * primary. At most one row per primary key can survive, even at capacity. */
+static void restore_sidecar_locked(const sidecar_offset_entry_t *disk, int count) {
+    sidecar_offset_entry_t pending[MAX_OFFSETS];
+    int edits = 0;
+    for (int i = 0; i < g_sidecar_count; ++i) {
+        if (g_sidecar_offsets[i].dirty_in_mem) pending[edits++] = g_sidecar_offsets[i];
+    }
+    g_sidecar_count = 0;
+    for (int i = 0; i < count; ++i) {
+        if (main_has_exact_binding_locked(disk[i].uuid, disk[i].bound_uncensor_rva,
+                                          disk[i].bound_cvar_ptr_rva)) {
+            (void)add_sidecar_offset_locked(&disk[i], NULL);
+        }
+    }
+    for (int i = 0; i < edits; ++i) {
+        (void)merge_sidecar_update_locked(&pending[i], pending[i].dirty_clear_mask, NULL);
+    }
 }
 
 bool sync_and_persist_sidecar_merged_ex(
@@ -1176,12 +1182,16 @@ bool sync_and_persist_sidecar_merged_ex(
      * if disk is still unreadable, keep valid opt_add in memory only and refuse to clobber disk! */
     pthread_mutex_lock(&g_lock);
     bool was_degraded = g_sidecar_load_degraded;
+    /* A partial main table cannot identify orphans. A failed primary save also
+     * leaves the previous main + sidecar pair as the only consistent disk copy.
+     * The cache I/O gate serializes both files for the duration of this operation. */
+    bool main_pending = g_cache_load_degraded || g_cache_dirty;
     pthread_mutex_unlock(&g_lock);
 
     sidecar_offset_entry_t rec_staged[MAX_OFFSETS];
     int nrec = 0;
-    bool disk_still_degraded = false;
-    if (was_degraded) {
+    bool disk_still_degraded = main_pending;
+    if (was_degraded && !main_pending) {
         cache_load_status_t rst = read_sidecar_stage_from_dir(dir, path, required_uid, read_fn, rec_staged, &nrec);
         if (rst == CACHE_LOAD_FAILED) {
             disk_still_degraded = true;
@@ -1195,75 +1205,16 @@ bool sync_and_persist_sidecar_merged_ex(
 
     pthread_mutex_lock(&g_lock);
     if (was_degraded && !disk_still_degraded) {
-        for (int i = 0; i < nrec; i++) {
-            if (is_builtin_sidecar_uuid_locked(rec_staged[i].uuid)) continue;
-            if (!main_has_exact_binding_locked(rec_staged[i].uuid,
-                                               rec_staged[i].bound_uncensor_rva,
-                                               rec_staged[i].bound_cvar_ptr_rva)) {
-                continue;
-            }
-            /* R22: Never let an older disk entry clobber a newer value accepted in memory during EIO!
-             * R46/R53: If a dirty in-memory entry shares the exact same binding, merge any missing
-             * non-zero fields from disk UNLESS the field was explicitly cleared during EIO. */
-            if (has_dirty_in_mem_sidecar_locked(rec_staged[i].uuid)) {
-                for (int j = 0; j < g_sidecar_count; j++) {
-                    if (strcmp(g_sidecar_offsets[j].uuid, rec_staged[i].uuid) == 0 &&
-                        g_sidecar_offsets[j].schema_ver == SIDECAR_SCHEMA_VER &&
-                        g_sidecar_offsets[j].bound_uncensor_rva == rec_staged[i].bound_uncensor_rva &&
-                        g_sidecar_offsets[j].bound_cvar_ptr_rva == rec_staged[i].bound_cvar_ptr_rva) {
-                        if (g_sidecar_offsets[j].cxa_guard_rva == 0ULL &&
-                            !(g_sidecar_offsets[j].dirty_clear_mask & SIDECAR_CLEAR_CXA_GUARD) &&
-                            rec_staged[i].cxa_guard_rva != 0ULL) {
-                            g_sidecar_offsets[j].cxa_guard_rva = rec_staged[i].cxa_guard_rva;
-                        }
-                        if (g_sidecar_offsets[j].locale_db_rva == 0ULL &&
-                            !(g_sidecar_offsets[j].dirty_clear_mask & SIDECAR_CLEAR_LOCALE_DB) &&
-                            rec_staged[i].locale_db_rva != 0ULL) {
-                            g_sidecar_offsets[j].locale_db_rva = rec_staged[i].locale_db_rva;
-                        }
-                        break;
-                    }
-                }
-                continue;
-            }
-            sidecar_offset_entry_t clean_disk = rec_staged[i];
-            clean_disk.dirty_in_mem = false;
-            clean_disk.dirty_clear_mask = SIDECAR_CLEAR_NONE;
-            (void)add_sidecar_offset_locked(&clean_disk, NULL);
-        }
+        restore_sidecar_locked(rec_staged, nrec);
         g_sidecar_load_degraded = false;
+    } else if (!disk_still_degraded) {
+        (void)prune_orphan_sidecar_locked();
     }
-    (void)prune_orphan_sidecar_locked();
     if (opt_add) {
-        if (opt_add->schema_ver != SIDECAR_SCHEMA_VER ||
-            !main_has_exact_binding_locked(opt_add->uuid, opt_add->bound_uncensor_rva, opt_add->bound_cvar_ptr_rva)) {
-            accepted = false;
-        } else {
-            sidecar_offset_entry_t to_store = *opt_add;
-            /* R46/R53: After final recovery & exact main-binding check, preserve existing non-zero fields
-             * for the EXACT same (uuid, bound_uncensor_rva, bound_cvar_ptr_rva) unless explicitly cleared,
-             * and retain explicit clear intent across EIO until disk recovers. Changed bindings NEVER inherit. */
-            uint32_t prior_clear_mask = SIDECAR_CLEAR_NONE;
-            sidecar_offset_entry_t existing;
-            if (lookup_sidecar_for_main_locked(opt_add->uuid,
-                                               opt_add->bound_uncensor_rva,
-                                               opt_add->bound_cvar_ptr_rva,
-                                               &existing) == SIDECAR_MATCH_VALID) {
-                prior_clear_mask = existing.dirty_clear_mask;
-                if (to_store.cxa_guard_rva == 0ULL && !(clear_mask & SIDECAR_CLEAR_CXA_GUARD)) {
-                    to_store.cxa_guard_rva = existing.cxa_guard_rva;
-                }
-                if (to_store.locale_db_rva == 0ULL && !(clear_mask & SIDECAR_CLEAR_LOCALE_DB)) {
-                    to_store.locale_db_rva = existing.locale_db_rva;
-                }
-            }
-            uint32_t next_clear_mask = prior_clear_mask | clear_mask;
-            if (to_store.cxa_guard_rva != 0ULL) next_clear_mask &= ~SIDECAR_CLEAR_CXA_GUARD;
-            if (to_store.locale_db_rva != 0ULL) next_clear_mask &= ~SIDECAR_CLEAR_LOCALE_DB;
-            to_store.dirty_in_mem = disk_still_degraded;
-            to_store.dirty_clear_mask = disk_still_degraded ? next_clear_mask : SIDECAR_CLEAR_NONE;
-            accepted = add_sidecar_offset_locked(&to_store, &evicted);
-        }
+        accepted = merge_sidecar_update_locked(opt_add, clear_mask, &evicted);
+        /* A provisional binding can replace a clean row. Require a successful
+         * reload against the final main table before pruning or writing. */
+        if (accepted && main_pending) g_sidecar_load_degraded = true;
     }
     if (accepted && !disk_still_degraded) {
         out_len = format_sidecar_tsv_locked(out_buf, sizeof(out_buf));

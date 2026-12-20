@@ -567,7 +567,12 @@ static void *dim2_adversarial_cvar_thread(void *arg) {
         usleep(1000);
     }
 
-    /* Phase 2 adversarial waves with deterministic PRNG microsecond jitter (100us..600us + inter-wave gaps) */
+    if (atomic_load_explicit(a->p1_done_ns, memory_order_acquire) == 0) {
+        fprintf(stderr, "Test 7i: setup did not complete before the writer deadline\n");
+        return NULL; /* Fewer than seven waves must fail the test. */
+    }
+
+    /* Keep three pairs of racing writes with the original seeded jitter. */
     uint32_t rng = 0xC0FFEE17u;
     static const struct { uint32_t fbits; uint32_t ival; uint8_t defb; } kWaves[6] = {
         { 0x3F800000u, 1u, 1u }, /* consistent 1 + default_byte=1 */
@@ -581,6 +586,20 @@ static void *dim2_adversarial_cvar_thread(void *arg) {
         rng = rng * 1664525u + 1013904223u;
         useconds_t jitter_us = 100u + (rng % 500u);
         usleep(45000u + jitter_us);
+        /* The assertion requires four independent observations: startup and
+         * three pairs. Don't overwrite an unconsumed pair with the next one.
+         * No handshake inside each pair. A timeout fails via waves_done. */
+        if ((w % 2) == 0) {
+            double deadline = now_ms() + 200.0;
+            while (atomic_load_explicit(&g_fake_cvar.fval, memory_order_acquire) ||
+                   atomic_load_explicit(&g_fake_cvar.val, memory_order_acquire)) {
+                if (now_ms() >= deadline) {
+                    fprintf(stderr, "Test 7i: previous input still pending before pair %d\n", w / 2 + 1);
+                    return NULL;
+                }
+                usleep(1000);
+            }
+        }
         if (kWaves[w].defb) {
             atomic_store_explicit(&g_fake_default_byte, 1, memory_order_release);
         }
@@ -3904,7 +3923,10 @@ int main(int argc, char **argv) {
             _Atomic uint32_t waves_done7i = 0;
             dim2_adv_args_t adv = { &p1_done_ns7i, &waves_done7i };
             pthread_t adv_th;
-            pthread_create(&adv_th, NULL, dim2_adversarial_cvar_thread, &adv);
+            if (pthread_create(&adv_th, NULL, dim2_adversarial_cvar_thread, &adv) != 0) {
+                fprintf(stderr, "Test 7i: could not start the simulated writer\n");
+                return 1;
+            }
             volatile sig_atomic_t running7i = 1;
             cnwow_pin_report_t rep7i;
             bool ok_7i = cnwow_pin_uncensor_ex(

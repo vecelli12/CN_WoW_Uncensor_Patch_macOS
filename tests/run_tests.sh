@@ -48,6 +48,11 @@ clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined 
     -o "$TMP/test_probe"
 "$TMP/test_probe"
 
+clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+    -Wall -Wextra -Werror "${CORE_SRCS[@]}" "$ROOT/tests/test_diagnostics.c" \
+    -o "$TMP/test_diagnostics"
+"$TMP/test_diagnostics"
+
 echo ""
 echo "=== [3/5] Helper & instance_lock tests (Release + ASan/UBSan + TSan) ==="
 clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror -Wno-unused-function -pthread \
@@ -153,6 +158,40 @@ if [ "$(grep -cF '${{ steps.pkg.outputs.zip_path }}' "$REL_YML")" -lt 2 ]; then
 fi
 echo "  [OK] release.yml packaging: candidate/v2.4.7 & v2.4.7 emit single-segment zip_path"
 
+python3 -B "$ROOT/tests/test_release_notes.py"
+
+# Exercise only the read-before-create guard, with an isolated, read-only CLI stub.
+GUARD_SH="$TMP/release-guard.sh"
+awk '
+    /- name: Refuse to edit an existing release or draft/ { in_guard=1; next }
+    in_guard && /- name:/ { exit }
+    in_guard && /^        run: \|/ { in_run=1; next }
+    in_run { sub(/^          /, ""); print }
+' "$REL_YML" > "$GUARD_SH"
+test -s "$GUARD_SH"
+mkdir "$TMP/guard"
+cat > "$TMP/guard/gh" <<'STUB'
+#!/bin/bash
+[[ "$*" == "api --method GET --paginate repos/test/sample/releases?per_page=100 --jq .[].tag_name" ]] || exit 64
+case "$SCENARIO" in
+    new)      printf 'v3.0.0\nv3.0.1-rc.1\nv3.0.10\n' ;;
+    existing) printf 'v3.0.0\nv3.0.1\nv2.4.7\n' ;;
+    error)    exit 17 ;;
+esac
+STUB
+chmod 700 "$TMP/guard/gh"
+for SCENARIO in new existing error; do
+    rc=0
+    env -i PATH="$TMP/guard:/usr/bin:/bin" SCENARIO="$SCENARIO" \
+        GITHUB_REPOSITORY=test/sample GITHUB_REF_NAME=v3.0.1 \
+        /bin/bash -eu "$GUARD_SH" > "$TMP/guard/log" 2>&1 || rc=$?
+    case "$SCENARIO/$rc" in
+        new/0|existing/1|error/17) ;;
+        *) echo "FAIL: release guard $SCENARIO returned $rc" >&2; exit 1 ;;
+    esac
+done
+echo "  [OK] release guard: unused tag, existing release/draft, failed lookup (offline)"
+
 # Core 4-module boundary & symbol-level DAG gate (enforces core/core_internal.h contract)
 MOD_OBJ="$TMP/mod_obj"
 mkdir -p "$MOD_OBJ"
@@ -238,6 +277,29 @@ if [ -n "$BAD_RV_GLOBS" ] || [ -n "$BAD_RV_IO" ]; then
 fi
 echo "  [OK] helper 6-module boundary gate: -Wshadow, pure result_verifier (0 Mach/IO/pthread/core deps)"
 
+# R4: reject invalid source notices before creating build/ or invoking the compiler.
+notice_test_root="$TMP/notice-inputs"
+mkdir -p "$notice_test_root/scripts"
+cp "$ROOT/scripts/build_app.sh" "$notice_test_root/scripts/"
+for notice in LICENSE THIRD_PARTY_NOTICES.txt; do
+    for invalid in missing empty directory; do
+        cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.txt" "$notice_test_root/"
+        target="$notice_test_root/$notice"
+        rm "$target"
+        case "$invalid" in
+            empty) : > "$target" ;;
+            directory) mkdir "$target"; touch "$target/item" ;;
+        esac
+        if /bin/bash "$notice_test_root/scripts/build_app.sh" > "$TMP/notice-check.log" 2>&1 ||
+           [ -e "$notice_test_root/build" ] || ! grep -Fq "$notice" "$TMP/notice-check.log"; then
+            echo "FAIL: invalid $notice ($invalid) reached build or lacked a diagnostic" >&2
+            exit 1
+        fi
+        if [ "$invalid" = directory ]; then rm "$target/item"; rmdir "$target"; fi
+    done
+done
+echo "  [OK] source notices: missing, empty and directory rejected before compilation (6 cases)"
+
 # R30 (C40): Atomic DMG failure-injection check (create fail & verify fail MUST preserve existing DMG byte-for-byte!)
 DMG_TEST_DIR="$TMP/dmg_r30"
 mkdir -p "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/MacOS"
@@ -247,13 +309,17 @@ cat > "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/Info.plist" << 'EOF'
 <plist version="1.0"><dict>
   <key>CFBundleExecutable</key><string>stub</string>
   <key>CFBundleIdentifier</key><string>com.cnwow.test.dmg</string>
-  <key>CFBundleShortVersionString</key><string>3.0.0</string>
-  <key>CFBundleVersion</key><string>3100</string>
+  <key>CFBundleShortVersionString</key><string>3.0.1</string>
+  <key>CFBundleVersion</key><string>3102</string>
 </dict></plist>
 EOF
 printf '#!/bin/sh\nexit 0\n' > "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/MacOS/stub"
 chmod +x "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/MacOS/stub"
-codesign --force --sign - "$DMG_TEST_DIR/CN-WoW Patcher.app" >/dev/null 2>&1
+valid_app="$DMG_TEST_DIR/CN-WoW Patcher.app"
+mkdir -p "$valid_app/Contents/Resources"
+cp "$ROOT/LICENSE" "$valid_app/Contents/Resources/LICENSE.txt"
+cp "$ROOT/THIRD_PARTY_NOTICES.txt" "$valid_app/Contents/Resources/THIRD_PARTY_NOTICES.txt"
+codesign --force --sign - "$valid_app" >/dev/null 2>&1
 
 OUT_R30="$DMG_TEST_DIR/existing.dmg"
 printf 'PREVIOUS_GOOD_DMG_PAYLOAD' > "$OUT_R30"
@@ -276,6 +342,31 @@ fi
 exit 0
 EOF
 chmod +x "$MOCK_HDI"
+
+# R4: direct packaging must reject signed but incomplete or stale app bundles.
+for name in LICENSE.txt THIRD_PARTY_NOTICES.txt; do
+    for invalid in missing empty directory stale symlink; do
+        bad_app="$DMG_TEST_DIR/$name-$invalid.app"
+        ditto "$valid_app" "$bad_app"
+        target="$bad_app/Contents/Resources/$name"
+        rm "$target"
+        case "$invalid" in
+            empty) : > "$target" ;;
+            directory) mkdir "$target"; touch "$target/item" ;;
+            stale) echo "previous version" > "$target" ;;
+            symlink) ln -s "$valid_app/Contents/Resources/$name" "$target" ;;
+        esac
+        codesign --force --sign - "$bad_app" >/dev/null 2>&1
+        if CNWOW_DMG_APP="$bad_app" CNWOW_HDIUTIL="$MOCK_HDI" \
+           "$ROOT/scripts/build_dmg.sh" "$OUT_R30" > "$TMP/bad-dmg.log" 2>&1 ||
+           ! grep -Fq "bundled $name" "$TMP/bad-dmg.log" ||
+           [ "$(shasum -a 256 "$OUT_R30" | awk '{print $1}')" != "$ORIG_SHA" ]; then
+            echo "FAIL: direct DMG packaging with $invalid $name" >&2
+            exit 1
+        fi
+    done
+done
+echo "  [OK] signed app notices: missing, empty, directory, stale, symlink refused; prior DMG unchanged (10 cases)"
 
 # 1. Create failure MUST preserve existing DMG and leave zero temp artifacts
 set +e

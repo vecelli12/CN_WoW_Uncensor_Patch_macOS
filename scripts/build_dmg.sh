@@ -11,6 +11,22 @@ if [ ! -d "$APP" ]; then
     exit 1
 fi
 
+# A caller may supply an existing, correctly signed app from a different build.
+check_notices() {
+    local resources="$1/Contents/Resources" source_name name
+    for name in LICENSE.txt THIRD_PARTY_NOTICES.txt; do
+        source_name="$name"
+        if [ "$name" = LICENSE.txt ]; then source_name=LICENSE; fi
+        if [ ! -f "$ROOT/$source_name" ] || [ ! -s "$ROOT/$source_name" ] ||
+           [ -L "$resources/$name" ] || [ ! -f "$resources/$name" ] ||
+           ! cmp -s "$ROOT/$source_name" "$resources/$name"; then
+            echo "error: missing or mismatched bundled $name; rebuild the app" >&2
+            exit 1
+        fi
+    done
+}
+
+check_notices "$APP"
 codesign --verify --deep --strict "$APP"
 
 APP_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
@@ -44,31 +60,33 @@ trap 'rm -rf "$STAGE" "$TMP_DMG"' EXIT
 echo "[1/3] Staging CN-WoW Patcher ${APP_VER} for DMG..."
 ditto "$APP" "$STAGE/CN-WoW Patcher.app"
 xattr -cr "$STAGE/CN-WoW Patcher.app" 2>/dev/null || true
+check_notices "$STAGE/CN-WoW Patcher.app"
 ln -s /Applications "$STAGE/Applications"
 
 cat > "$STAGE/安装说明.txt" << EOF
 CN-WoW Patcher for macOS (${APP_VER}) 安装说明
 ==================================================
 
-1. 拖拽安装
-   将「CN-WoW Patcher.app」拖入右侧「Applications（应用程序）」文件夹即可完成安装。
+适用于搭载 Apple Silicon（M 系列芯片）的 Mac，需要 macOS 14.0 或更高版本。
 
-2. 若首次打开提示“已损坏”或“无法验证开发者”
-   本工具为开源自签名构建，未向 Apple 付费公证。打开「终端」执行：
-   xattr -cr "/Applications/CN-WoW Patcher.app"
-   然后重新双击打开即可。
+一、首次安装
+   请先阅读项目首页的「快速上手」，按第 1 步至第 3 步依次操作。
+   https://github.com/vecelli12/CN_WoW_Uncensor_Patch_macOS#readme
 
-3. 首次使用前提（仅需配置一次）
-   - 架构要求：Apple Silicon（M 系列芯片），macOS 14.0 及以上
-   - SIP 调试放行：关机后长按电源键进入恢复模式 -> 实用工具 -> 终端，执行：
-       csrutil enable --without debug
-     重启后即可生效（仅放行调试附加权限，其余 SIP 保护保持开启；软件内亦提供一键复制引导与还原命令）。
+   安装时，把「CN-WoW Patcher.app」拖到「Applications（应用程序）」文件夹。
+   如提示「已损坏」或「无法验证开发者」，请按教程第 2 步的完整说明处理。
+   打开 APP 后，在 APP 主界面点击「安装后台服务」。
 
-4. 使用方式与安全说明
-   - 打开软件后点击「安装后台服务」（输入一次管理员密码），后续开机自动静默待命。
-   - 纯内存生效，不修改任何暴雪游戏文件。
-   - 若游戏安装在外置硬盘并提示权限受限，点击软件内「打开权限设置」与「在 Finder 定位后台」，
-     将后台程序拖入「完全磁盘访问权限」列表勾选即可。
+二、从旧版升级
+   将新版拖到「应用程序」文件夹，选择「替换」。
+   打开 APP，在 APP 主界面按提示点击「更新后台服务」。
+   如果出现「需重启」，请完全退出对应的游戏窗口，再从战网进入。
+   只需重启游戏，不用重启电脑。
+   如提示「已损坏」或「无法验证开发者」，请看首页教程第 2 步。若外置盘权限受限，请看首页「外接硬盘 / 移动 SSD」说明。
+
+三、查看许可证和来源说明
+   在「应用程序」中右键点击「CN-WoW Patcher」，选择「显示包内容」，
+   依次打开 Contents 和 Resources，查看 LICENSE.txt 和 THIRD_PARTY_NOTICES.txt。
 EOF
 
 echo "[2/3] Creating compressed UDZO disk image..."

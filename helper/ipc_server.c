@@ -400,17 +400,20 @@ size_t build_snapshot_frames_locked(uint64_t seq, char *buf, size_t cap) {
         const char *rstab_tok = (p->flavor == CNWOW_FLAVOR_RETAIL) ? rv_stab_token(p->retail_stability) : "na";
         long long lts = (long long)p->launch_epoch_s;
         long long cts = (long long)p->last_confirm_epoch_s;
+        bool extra_pending = false;
+        bool saved = p->need_restart && p->restart_reason == RESTART_REASON_NEW_BUILD_CALIBRATED &&
+                     calibration_saved_locked(&p->cal_record, &extra_pending);
 
         n = snprintf(buf + pos, cap - pos,
                      "INST\tepoch=%llu\tseq=%llu\tid=%llu\tflavor=%s\tstate=%s"
-                     "\trestart=%d\treason=%s\tpersisted=%d\tfirst=%s"
+                     "\trestart=%d\treason=%s\tpersisted=%d%s\tfirst=%s"
                      "\trpatch=%s\trcov=%s\trstab=%s\tlaunch_ts=%lld\tconfirm_ts=%lld\n",
                      (unsigned long long)epoch, (unsigned long long)seq,
                      (unsigned long long)iid,
                      flavor_wire_token(p->flavor), st_tok,
                      p->need_restart ? 1 : 0,
                      restart_reason_token(p->restart_reason),
-                     p->cal_persisted ? 1 : 0,
+                     saved ? 1 : 0, extra_pending ? "\textra_pending=1" : "",
                      first_effect_token(p->first_effect),
                      rp_tok, rcov_tok, rstab_tok, lts, cts);
         if (n < 0 || (size_t)n >= cap - pos) return 0;

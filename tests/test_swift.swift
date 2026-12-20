@@ -34,7 +34,7 @@ func testReadyAndUpgradeDetection() {
     check(SemVer.parse("3.0.0")! < SemVer.parse("3.1.0")!, "3.0.0 < 3.1.0")
     check(SemVer.parse("bad-ver") == nil && SemVer.parse("") == nil, "invalid SemVer returns nil")
 
-    for newerVer in ["3.0.1-alpha.1", "3.0.1", "3.1.0", "4.0.0"] {
+    for newerVer in ["3.0.2-rc.1", "3.0.2", "3.1.0", "4.0.0"] {
         var stNewer = HelperState()
         _ = HelperClient.parseProtocolLine("READY\tpid=1234\tsip=1\tdaemon=1\tver=\(newerVer)\tenabled=1", into: &stNewer)
         check(stNewer.daemonVersionRelation == .newer && stNewer.isDaemonNewer && !stNewer.isDaemonOutdated,
@@ -143,6 +143,15 @@ func testReadyAndUpgradeDetection() {
 }
 
 func testStatusFormatterMatrix() {
+    let warning = LogWindowView.colorForLine("[警告]")
+    for text in ["未落盘", "缓存未保存", "扩展信息暂未保存", "部分保存"] {
+        check(LogWindowView.colorForLine(text) == warning, "Storage warning color: \(text)")
+    }
+    check(LogWindowView.colorForLine("已保存") != warning, "A clean save is not a warning")
+    check(LogWindowView.colorForLine("写入失败，暂未保存") == LogWindowView.colorForLine("[错误]"),
+          "Failure has priority over the storage warning")
+    print("  [OK] R2 log coloring: old and new wording, success and error priority")
+
     // Handshaking
     var st = HelperState()
     st.phase = .handshaking
@@ -225,6 +234,16 @@ func testStatusFormatterMatrix() {
     st.foreverState = "partial"
     let dFPart = StatusFormatter.format(st)
     check(dFPart.tone == .orange && dFPart.text.contains("部分生效"), "partial text")
+
+    // v1 cannot supply a reason. Do not tell an already enabled user to turn it on.
+    var legacy = HelperState()
+    _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=2.4.7\tenabled=1", into: &legacy)
+    _ = HelperClient.parseProtocolLine("STATE\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=need_restart\tfstate=need_restart\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", into: &legacy)
+    let fallback = StatusFormatter.format(legacy)
+    check(legacy.enabled && fallback.tone == .orange && fallback.text.contains("游戏启动前开启") &&
+          fallback.text.contains("退出游戏") && !fallback.text.contains("请先开启"), "Legacy restart prompt: \(fallback.text)")
+
+    print("  [OK] R2 legacy restart fallback while enabled")
 
     // Dual-box: Forever active + Retail need_restart -> exact split, NOT green!
     st.hasForever = true
@@ -347,7 +366,7 @@ func testStatusFormatterMatrix() {
     // Battle.net running (with or without game)
     stLbl.bnetRunning = true
     let hBnet = StatusFormatter.bottomHint(stLbl)
-    check(hBnet.tone == .gold && hBnet.text.contains("从战网正常进入游戏"), "bnet running bottom hint: \(hBnet.text)")
+    check(hBnet.tone == .gold && hBnet.text.contains("从战网正常进入游戏") && hBnet.text.contains("首次识别"), "bnet running bottom hint: \(hBnet.text)")
 
     // Game running with Battle.net open
     stLbl.gameRunning = true
@@ -436,6 +455,25 @@ func testBattleNetLauncher() {
         isExecutable: { _ in false }
     )
     check(pickedNone == nil, "returns nil when Battle.net is not installed")
+
+    // Use only a disposable fixture. No LaunchServices lookups or app launches.
+    let fm = FileManager.default
+    let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let personal = "/Users/tester/Applications/Battle.net.app"
+    check(BattleNetLauncher.fallbackPaths(home: "/Users/tester", applications: folder) == [personal],
+          "unavailable application directory must keep the personal fallback")
+    do {
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: folder) }
+        for name in ["Zed", "A Games", ".hidden", "Other.app", "战网#1", "Zed/Nested"] {
+            try fm.createDirectory(at: folder.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        let expected = [personal] + ["A Games", "Zed", "战网#1"].map { folder.path + "/" + $0 + "/Battle.net.app" }
+        check(BattleNetLauncher.fallbackPaths(home: "/Users/tester", applications: folder) == expected,
+              "one-level search, stable priority, hidden files, UTF-8, spaces and bundle exclusions")
+    } catch {
+        check(false, "failed to create directory fixture \(error)")
+    }
 
     print("  [OK] BattleNetLauncher bundle validation & priority resolution")
 }
@@ -3712,7 +3750,7 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
         let instLines = StatusFormatter.formatInstanceLines(sess.state, timeZone: utc)
         check(instLines.count == 2 &&
               instLines[0].contains("无限服 #1") && instLines[0].contains("已验证") && instLines[0].contains("确认于") &&
-              instLines[1].contains("无限服 #2") && instLines[1].contains("新版本已识别并缓存"),
+              instLines[1].contains("无限服 #2") && instLines[1].contains("版本已识别并保存"),
               "R10/R12 anonymous per-instance lines: \(instLines)")
 
         // Ordering: older seq=4 MUST be dropped without mutating state or renewing timestamp
@@ -3809,19 +3847,44 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
         check(sess.state.instances.isEmpty && !sess.state.gameRunning, "§2.2 valid empty list count=0 clears instances")
 
         // Single-instance restart reasons: already_running vs new_build_calibrated (persisted vs unpersisted)
-        for (reason, persisted, expectedSub) in [
-            ("already_running", 0, "启动早于后台服务"),
-            ("new_build_calibrated", 1, "新版本已识别并缓存"),
-            ("new_build_calibrated", 0, "未落盘")
+        for (reason, persisted, extra, expectedSub) in [
+            ("none", 0, "", "游戏启动前开启"),
+            ("unverified", 0, "", "首次结果未验证"),
+            ("already_running", 0, "", "游戏早于后台启动"),
+            ("new_build_calibrated", 1, "", "版本已识别并保存"),
+            ("new_build_calibrated", 0, "", "暂未保存"),
+            ("new_build_calibrated", 1, "\textra_pending=1", "扩展信息暂未保存"),
+            ("new_build_calibrated", 0, "\textra_pending=1", "保持后台运行"),
+            ("new_build_calibrated", 1, "\textra_pending=bad", "")
         ] {
             var sR = HelperProtocolSession()
             _ = sR.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\tproto=2\tepoch=3000\tcaps=inst_v1", now: t0)
             _ = sR.ingestLine("HELLO_OK\tproto=2\tepoch=3000\tcaps=inst_v1", now: t0)
             _ = sR.ingestLine("SNAP_BEGIN\tepoch=3000\tseq=1\tcount=1\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=need_restart\tfstate=need_restart\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0)
-            _ = sR.ingestLine("INST\tepoch=3000\tseq=1\tid=401\tflavor=forever\tstate=need_restart\trestart=1\treason=\(reason)\tpersisted=\(persisted)\tfirst=unknown\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000100\tconfirm_ts=0", now: t0)
+            _ = sR.ingestLine("INST\tepoch=3000\tseq=1\tid=401\tflavor=forever\tstate=need_restart\trestart=1\treason=\(reason)\tpersisted=\(persisted)\(extra)\tfirst=unknown\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000100\tconfirm_ts=0", now: t0)
             _ = sR.ingestLine("SNAP_END\tepoch=3000\tseq=1\tcount=1", now: t0)
+            if expectedSub.isEmpty {
+                check(sR.state.instances.isEmpty, "Malformed optional storage state invalidates the snapshot")
+                continue
+            }
             let dr = StatusFormatter.format(sR.state, timeZone: utc)
-            check(dr.tone == .orange && dr.text.contains(expectedSub),
+            let hint = StatusFormatter.bottomHint(sR.state)
+            check(hint.tone == .orange && hint.text.contains("需重启") && !hint.text.contains("即可自动生效"),
+                  "Restart requirement takes priority over generic Battle.net instructions")
+            if reason == "new_build_calibrated" {
+                let cards = PatcherViewModel.buildInstanceCards(from: sR.state, timeZone: utc)
+                let label = persisted == 0 ? "未保存" : (extra.isEmpty ? "已保存" : "部分保存")
+                check(cards.first?.extraBadge == label && cards.first?.detail.contains(expectedSub) == true,
+                      "Per-window storage badge and detail match restart state")
+                check(!dr.text.contains("新版本") && !dr.text.contains("已生效") && dr.text.contains("退出游戏"),
+                      "Empty cache does not imply an update or success")
+            }
+            if reason == "none" {
+                let cards = PatcherViewModel.buildInstanceCards(from: sR.state, timeZone: utc)
+                check(sR.state.enabled && !dr.text.contains("请先开启") &&
+                      cards.first?.detail.contains(expectedSub) == true, "Consistent v2 restart fallback")
+            }
+            check(dr.tone == .orange && dr.trayMode == .ready && dr.text.contains(expectedSub),
                   "R12 restart reason \(reason)/\(persisted): \(dr.text)")
         }
     }
@@ -4229,8 +4292,8 @@ func testControlCenterViewModel() {
           "same-minute launches render HH:MM:SS: \(cards[0].launchTime), \(cards[1].launchTime)")
     check(cards[0].extraTone == .orange && cards[0].extraBadge == "12.0 复核异常",
           "retail coverage conflict renders orange warning badge, not green active: \(cards[0].extraBadge ?? "nil")")
-    check(cards[1].extraBadge == "未落盘" && cards[1].extraTone == .orange,
-          "new_build_calibrated unpersisted renders orange 未落盘 badge")
+    check(cards[1].extraBadge == "未保存" && cards[1].extraTone == .orange,
+          "new_build_calibrated unpersisted renders orange 未保存 badge")
 
     // R29 (C32): Hidden NSWindow + 4-edge NSHostingView layout height MUST stay bounded <= maxWindowHeight even with 16 instances + SIP guide + external drive!
     do {
@@ -4448,7 +4511,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
     }
 
-    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2 / beta.3 / rc.1) vs final release (3.0.0 / build 3100)
+    // R27 (C38): Distinguish older prereleases and the last stable version from this candidate
     do {
         check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
               SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&
@@ -4460,13 +4523,23 @@ func testR25R26R27LifecycleAndBuildIdentity() {
               SemVer.parse("3.0.0-rc.1")! < SemVer.parse("3.0.0")!,
               "R27 SemVer multi-token prerelease precedence")
 
-        for oldPreVer in ["3.0.0-alpha.1", "3.0.0-alpha.1.1", "3.0.0-beta.1", "3.0.0-beta.2", "3.0.0-beta.3", "3.0.0-rc.1"] {
+        for oldPreVer in ["3.0.0-alpha.1", "3.0.0-alpha.1.1", "3.0.0-beta.1", "3.0.0-beta.2", "3.0.0-beta.3", "3.0.0-rc.1", "3.0.0", "3.0.1-alpha.1", "3.0.1-rc.1", "3.0.1-rc.2"] {
             var stOldAlpha = HelperState()
             _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(oldPreVer)\tenabled=1\tproto=2\tepoch=50\tcaps=inst_v1", into: &stOldAlpha)
             check(stOldAlpha.daemonVersionRelation == .older && stOldAlpha.isDaemonOutdated,
                   "R27 old \(oldPreVer) daemon MUST be flagged outdated by \(kExpectedHelperVer) UI")
             var dOld = DaemonLifecycleSession(); _ = dOld.applyReadyState(stOldAlpha)
             check(dOld.controlsState(installed: true).primaryAction == .update, "R27 old \(oldPreVer) offers .update")
+        }
+
+        for (version, build) in [("3.0.0", 3100), ("3.0.1-rc.1", 3101)] {
+            var prior = HelperState()
+            _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(version)\tbuild=\(build)\tenabled=1\tproto=2\tepoch=50\tcaps=inst_v1", into: &prior)
+            var session = DaemonLifecycleSession()
+            _ = session.applyReadyState(prior)
+            let controls = session.controlsState(installed: true)
+            check(prior.isDaemonOutdated && controls.primaryAction == .update && controls.buttonEnabled,
+                  "Installed \(version) build \(build) must offer an active update button")
         }
 
         // Same SemVer with older/exact/newer build numbers
@@ -5850,7 +5923,7 @@ func testR44R47R50AndMacNativeM01ToM06() {
             // Uninstalled + SIP allowed -> install hint
             let ctlInst = dm.controlsState(installed: false)
             let hInst = dm.disconnectedHint(controls: ctlInst, cachedLocalSIP: .allowed, registrationStatus: .notFound, bnetRunning: bnet)
-            check(hInst.text.contains("完成后台服务安装后"), "offline uninstalled hint: \(hInst.text)")
+            check(hInst.text.contains("完成后台服务安装后") && hInst.text.contains("首次识别") && hInst.text.contains("重开"), "offline uninstalled hint: \(hInst.text)")
 
             // Installed + disconnected -> reconnect/reinstall hint (NOT "安装后台服务后…")
             let ctlReinst = dm.controlsState(installed: true)

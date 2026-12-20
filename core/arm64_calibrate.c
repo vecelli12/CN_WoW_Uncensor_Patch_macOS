@@ -1901,6 +1901,12 @@ static void record_ctor_off(uint32_t *slot, bool *ambig, uint32_t off) {
     }
 }
 
+/* AArch64 encodes the three registers as five-bit fields. Only extract
+ * fields here. The caller decides whether register 31 is meaningful. */
+static inline unsigned ctor_register(uint32_t instruction, unsigned shift) {
+    return (instruction >> shift) & 31u;
+}
+
 /*
  * Locate the byte-offset of the default-value field written inside CVarBool::CVarBool:
  * requires a complete, strictly straight-line basic block ending at RET or unconditional tail B
@@ -1953,11 +1959,11 @@ static uint32_t ctor_find_default_field_internal(
             return 0;
         }
 
-        /* STRB Wt, [Xn, #imm12] (unsigned offset) */
-        if ((insn & 0xffc00000u) == 0x39000000u) {
-            int rt = (int)(insn & 0x1fu);
-            int rn = (int)((insn >> 5) & 0x1fu);
-            uint32_t imm12 = (insn >> 10) & 0xfffu;
+        // Unsigned byte store. Its unscaled displacement occupies bits 21..10.
+        if (insn >> 22 == (0x39000000u >> 22)) {
+            const unsigned rn = ctor_register(insn, 5);
+            const unsigned rt = ctor_register(insn, 0);
+            const uint32_t imm12 = (insn >> 10) & 4095u;
             if (rn < 31 && rt < 31 && imm12 >= 0x20 && imm12 <= 0x400 &&
                 (this_regs & (1u << rn)) != 0) {
                 if (def_regs & (1u << rt)) {
@@ -1969,10 +1975,11 @@ static uint32_t ctor_find_default_field_internal(
             continue;
         }
 
-        /* MOV Xd, Xm / MOV Wd, Wm (ORR Rd, ZR, Rm, LSL #0) */
-        if ((insn & 0x7fe0ffe0u) == 0x2a0003e0u) {
-            int rd = (int)(insn & 0x1fu);
-            int rm = (int)((insn >> 16) & 0x1fu);
+        // Register copy. Ignore width for matching, retain it for provenance.
+        const uint32_t copy_mask = 0x7fe0ffe0u;
+        if ((insn & copy_mask) == 0x2a0003e0u) {
+            const unsigned rm = ctor_register(insn, 16);
+            const unsigned rd = ctor_register(insn, 0);
             if (rd >= 31) continue;
             bool is_64   = ((insn & 0x80000000u) != 0);
             bool is_this = (rm < 31) && ((this_regs >> rm) & 1u) && is_64;

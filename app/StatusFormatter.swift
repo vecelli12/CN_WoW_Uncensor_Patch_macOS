@@ -1,9 +1,9 @@
 import Foundation
 
 // MARK: - Shared App & Helper Constants
-let kAppVersion           = "v3.0.0"
-let kExpectedHelperVer    = "3.0.0"
-let kExpectedHelperBuild  = 3100
+let kAppVersion           = "v3.0.1"
+let kExpectedHelperVer    = "3.0.1"
+let kExpectedHelperBuild  = 3102
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -163,6 +163,7 @@ struct HelperInstanceState: Equatable {
     let retailStability: String // "na" | "unchecked" | "pending" | "confirmed" | "invalidated"
     let launchEpoch: Int64
     let confirmEpoch: Int64
+    var extraCachePending: Bool = false  // Older helpers omit this optional flag.
 }
 
 enum HelperBuildState: Equatable {
@@ -436,16 +437,22 @@ enum StatusFormatter {
         }
     }
 
-    static func restartDetailText(reason: String, persisted: Bool) -> String {
+    static func restartDetailText(reason: String, persisted: Bool, extraCachePending: Bool = false) -> String {
         switch reason {
         case "new_build_calibrated":
-            return persisted ? "新版本已识别并缓存，请重启游戏生效" : "新版本已识别（未落盘，重开后台需重校），请重启游戏"
+            guard persisted else {
+                return "已识别但暂未保存，请保持后台运行，完全退出游戏后重开"
+            }
+            if extraCachePending {
+                return "基本信息已保存，扩展信息暂未保存。请完全退出游戏后重开"
+            }
+            return "版本已识别并保存，请完全退出游戏，再从战网启动"
         case "already_running":
-            return "启动早于后台服务，请重启一次游戏"
+            return "游戏早于后台启动，请完全退出后重开。首次识别可能还需再开一次"
         case "unverified":
-            return "首次结果未验证，请重启一次游戏"
+            return "首次结果未验证，请完全退出游戏后重开"
         default:
-            return "反和谐需在游戏启动前开启，请重启一次游戏"
+            return "反和谐需在游戏启动前开启，请完全退出游戏后重开"
         }
     }
 
@@ -528,9 +535,9 @@ enum StatusFormatter {
                     stateText = "已锁定(未读回 CVar)"
                 }
             case "need_restart":
-                stateText = "需重启 · \(restartDetailText(reason: inst.restartReason, persisted: inst.persisted))"
+                stateText = "需重启 · \(restartDetailText(reason: inst.restartReason, persisted: inst.persisted, extraCachePending: inst.extraCachePending))"
             case "calibrating":
-                stateText = "校准中…"
+                stateText = "正在识别游戏版本…"
             case "pinning":
                 stateText = "锁定中…"
             case "failed":
@@ -608,7 +615,7 @@ enum StatusFormatter {
             return ("外服跳过", true, false, false)
         case "locked":         return ("已锁定(未验证)", false, false, false)
         case "need_restart":   return ("需重启", false, false, false)
-        case "calibrating":    return ("校准中", false, false, false)
+        case "calibrating":    return ("识别中", false, false, false)
         case "pinning":        return ("锁定中", false, false, false)
         case "perm_denied":    return ("磁盘权限受限", false, false, false)
         case "region_unknown": return ("区服未知", false, false, false)
@@ -628,7 +635,7 @@ enum StatusFormatter {
                 return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
             }
             if only.state == "need_restart" {
-                let text = "\(restartDetailText(reason: only.restartReason, persisted: only.persisted))\(truncSuffix)"
+                let text = "\(restartDetailText(reason: only.restartReason, persisted: only.persisted, extraCachePending: only.extraCachePending))\(truncSuffix)"
                 return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
             }
             if only.state == "active" && only.flavor == "retail" {
@@ -875,7 +882,7 @@ enum StatusFormatter {
                 case "perm_denied":    return "磁盘权限受限"
                 case "region_unknown": return "区服未知"
                 case "pinning":        return "锁定中…"
-                case "calibrating":    return "校准中…"
+                case "calibrating":    return "识别中…"
                 case "need_restart":   return "需重启"
                 case "failed":         return "未命中"
                 case "paused":         return "已暂停"
@@ -907,13 +914,13 @@ enum StatusFormatter {
             let text = "游戏运行中（反和谐已暂停，保持原版）"
             return DisplayStatus(text: text, tone: .orange, trayMode: .paused, menuTitle: "CN-WoW Patcher · \(text)")
         case "calibrating":
-            let text = "发现新版本，正在自动校准反和谐偏移…"
+            let text = "正在识别当前游戏版本，请稍候…"
             return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
         case "pinning":
             let text = "已捕获游戏启动 · 共享内存直写锁定中…"
             return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
         case "need_restart":
-            let text = "请重启一次游戏（反和谐需在游戏启动前开启）"
+            let text = restartDetailText(reason: "none", persisted: false)
             return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
         case "failed":
             let text = "反和谐未命中，请重启游戏重试（查看日志）"
@@ -1115,7 +1122,7 @@ enum StatusFormatter {
         if !st.enabled {
             if st.isControlsEnabled {
                 return BottomHint(
-                    text: "当前已暂停反和谐，开启右侧开关后，后台此后新识别的游戏窗口将自动生效",
+                    text: "当前已暂停反和谐，开启右侧开关后仅处理后台此后新识别的游戏窗口",
                     tone: .muted
                 )
             }
@@ -1139,9 +1146,15 @@ enum StatusFormatter {
                 tone: .orange
             )
         }
+        if st.hasInstanceSnapshots && st.instances.contains(where: { $0.state == "need_restart" }) {
+            return BottomHint(
+                text: "请完全退出标记为「需重启」的游戏窗口，再从战网打开",
+                tone: .orange
+            )
+        }
         if st.bnetRunning {
             return BottomHint(
-                text: "从战网正常进入游戏即可自动生效 · 支持多开/重开独立处理",
+                text: "从战网正常进入游戏，首次识别或更新后请留意重开提示",
                 tone: .gold
             )
         }

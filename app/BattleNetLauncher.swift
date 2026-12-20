@@ -52,6 +52,23 @@ enum BattleNetLauncher {
         }
     }
 
+    /// One level only. Keep the user's folder first and sort by the folder
+    /// name, independent of the order returned by the filesystem.
+    static func fallbackPaths(home: String, applications: URL) -> [String] {
+        let userBundle = home + "/Applications/Battle.net.app"
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: applications, includingPropertiesForKeys: nil, options: []
+        ) else { return [userBundle] }
+
+        let names = entries.map(\.lastPathComponent).filter {
+            $0.first != "." && !$0.hasSuffix(".app")
+        }
+        return [userBundle] + names.sorted().map {
+            applications.appendingPathComponent($0, isDirectory: true)
+                .appendingPathComponent("Battle.net.app", isDirectory: true).path
+        }
+    }
+
     /// Discover Battle.net.app across running instances, /Applications, LaunchServices, and common subdirs.
     static func findBundlePath() -> String? {
         let runningPath = runningApplication()?.bundleURL?.path
@@ -61,14 +78,10 @@ enum BattleNetLauncher {
             lsPaths.append(url.path)
         }
 
-        var fallbacks: [String] = [
-            NSHomeDirectory() + "/Applications/Battle.net.app"
-        ]
-        if let subs = try? FileManager.default.contentsOfDirectory(atPath: "/Applications") {
-            for sub in subs.sorted() where !sub.hasPrefix(".") && !sub.hasSuffix(".app") {
-                fallbacks.append("/Applications/\(sub)/Battle.net.app")
-            }
-        }
+        let fallbacks = fallbackPaths(
+            home: NSHomeDirectory(),
+            applications: URL(fileURLWithPath: "/Applications", isDirectory: true)
+        )
 
         return selectBundlePath(
             runningBundlePath: runningPath,

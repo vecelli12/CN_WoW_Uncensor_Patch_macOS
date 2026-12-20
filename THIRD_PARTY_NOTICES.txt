@@ -1,0 +1,15 @@
+CN-WoW Patcher for macOS
+代码来源与许可说明
+
+本项目的 MIT 许可证全文及版权声明见随附的 LICENSE.txt（源码仓库中为 LICENSE）。
+
+Windows 版 CNWoW_Patcher
+作者　adavak
+项目　https://github.com/adavak/CNWoW_Patcher
+Mac 版早期的反和谐及载入界面修复方案参考了该项目。
+原项目的权利归其权利人所有。本项目的 MIT 声明不改变原项目的许可条款。
+
+社区贡献
+https://github.com/vecelli12/CN_WoW_Uncensor_Patch_macOS/pull/1
+早期的目录识别、自动校准和诊断功能参考了该提案中的实现。该提案提交时，
+项目和贡献分支均采用 MIT 许可证。相关版本记录保留在 README 中。

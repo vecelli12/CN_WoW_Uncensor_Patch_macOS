@@ -510,6 +510,34 @@ static bool session_cal_commit_eligible_locked(void *raw_ctx) {
     return false;
 }
 
+static bool save_session_sidecar(const uncensor_target_ops_t *ops, const char *dir,
+                                 uid_t uid, const sidecar_offset_entry_t *record) {
+    if (!dir || !dir[0]) return false;
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, SIDECAR_FILENAME);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+    return sync_and_persist_sidecar_at_ex(dir, path, uid, ops->cache_read, ops->cache_write,
+                                         record, NULL, NULL);
+}
+
+bool save_background_sidecar(const char *dir, const char *path, uid_t uid,
+                             const sidecar_offset_entry_t *record, bool *accepted) {
+    bool saved = persist_sidecar_at_ex(dir, path, uid, NULL, record, accepted, NULL);
+    /* The I/O gate is released. A single write may have saved other rows too. */
+    if (saved) broadcast_state();
+    return saved;
+}
+
+/* An unrelated client may have no optional fields but still finish a pending
+ * primary write. Share the same retry rule with the warm path. Never do I/O
+ * under g_lock. The persistence layer rechecks the primary under its I/O gate. */
+static bool retry_pending_sidecar(const uncensor_target_ops_t *ops, const char *dir, uid_t uid) {
+    pthread_mutex_lock(&g_lock);
+    bool pending = !g_cache_load_degraded && !g_cache_dirty && sidecar_dirty_locked();
+    pthread_mutex_unlock(&g_lock);
+    return pending && save_session_sidecar(ops, dir, uid, NULL);
+}
+
 void run_uncensor_target_with_ops(
     pid_t pid,
     uint64_t start_time_us,
@@ -583,7 +611,7 @@ void run_uncensor_target_with_ops(
         pthread_mutex_unlock(&g_lock);
         if (!cal_still_active) return;
         broadcast_state();
-        emit_log("检测到新版本 [%s] (UUID %.8s…)，正在自动校准反和谐偏移…",
+        emit_log("本机暂无匹配记录 [%s] (UUID %.8s…)，正在识别游戏版本…",
                  cnwow_flavor_name(flavor), bin.uuid_str);
 
         cnwow_calibration_t cal;
@@ -595,7 +623,8 @@ void run_uncensor_target_with_ops(
             snprintf(cal.error, sizeof(cal.error), "目标进程在校准提交前已退出或 PID 已复用");
         }
 
-        bool cache_saved = false;
+        sidecar_offset_entry_t record = {0};
+        bool cache_saved = false, extra_pending = false;
         bool evicted_old = false;
         bool session_still_eligible = true;
 
@@ -623,7 +652,7 @@ void run_uncensor_target_with_ops(
                 .session_gen = cal_gen,
             };
             cache_sync_result_t sres;
-            cache_saved = sync_and_persist_offsets_checked(
+            (void)sync_and_persist_offsets_checked(
                 cache_dir, cache_file, cache_uid,
                 ops->cache_read, ops->cache_write,
                 true, bin.uuid_str, cal.uncensor_rva, cal.cvar_ptr_rva,
@@ -641,26 +670,18 @@ void run_uncensor_target_with_ops(
                          sres.entry_conflict
                              ? "同 UUID 偏移记录与现有缓存冲突，已保留原有记录并拒绝提交"
                              : "校准记录未能写入偏移缓存");
-            } else if (cache_dir && cache_dir[0]) {
-                uint64_t sc_locale_rva = (flavor == CNWOW_FLAVOR_RETAIL) ? cal.locale_db_rva : 0ULL;
-                if (cal.guard_rva != 0ULL || sc_locale_rva != 0ULL) {
-                    char sidecar_path[1024];
-                    int sn = snprintf(sidecar_path, sizeof(sidecar_path), "%s/%s", cache_dir, SIDECAR_FILENAME);
-                    if (sn > 0 && (size_t)sn < sizeof(sidecar_path)) {
-                        sidecar_offset_entry_t sc;
-                        memset(&sc, 0, sizeof(sc));
-                        sc.schema_ver = SIDECAR_SCHEMA_VER;
-                        snprintf(sc.uuid, sizeof(sc.uuid), "%s", bin.uuid_str);
-                        sc.bound_uncensor_rva = cal.uncensor_rva;
-                        sc.bound_cvar_ptr_rva = cal.cvar_ptr_rva;
-                        sc.cxa_guard_rva = cal.guard_rva;
-                        sc.locale_db_rva = sc_locale_rva;
-                        (void)sync_and_persist_sidecar_at_ex(
-                            cache_dir, sidecar_path, cache_uid,
-                            ops->cache_read, ops->cache_write,
-                            &sc, NULL, NULL
-                        );
-                    }
+            } else {
+                record.schema_ver = SIDECAR_SCHEMA_VER;
+                snprintf(record.uuid, sizeof(record.uuid), "%s", bin.uuid_str);
+                record.bound_uncensor_rva = cal.uncensor_rva;
+                record.bound_cvar_ptr_rva = cal.cvar_ptr_rva;
+                record.cxa_guard_rva = cal.guard_rva;
+                if (flavor == CNWOW_FLAVOR_RETAIL) record.locale_db_rva = cal.locale_db_rva;
+                if (record.cxa_guard_rva || record.locale_db_rva) {
+                    /* Read back the actual record below, including a possible concurrent retry. */
+                    (void)save_session_sidecar(ops, cache_dir, cache_uid, &record);
+                } else {
+                    (void)retry_pending_sidecar(ops, cache_dir, cache_uid);
                 }
             }
         }
@@ -675,7 +696,8 @@ void run_uncensor_target_with_ops(
                     g_procs[i].need_restart = true;
                     g_procs[i].restart_reason = RESTART_REASON_NEW_BUILD_CALIBRATED;
                     g_procs[i].first_effect = FIRST_EFFECT_UNKNOWN;
-                    g_procs[i].cal_persisted = cache_saved;
+                    g_procs[i].cal_record = record;
+                    cache_saved = calibration_saved_locked(&record, &extra_pending);
                     committed_to_session = true;
                 }
             }
@@ -712,15 +734,15 @@ void run_uncensor_target_with_ops(
             if (evicted_old) {
                 emit_log("提示: 偏移缓存已满 (%d 条)，已自动淘汰最早的旧版本记录", MAX_OFFSETS);
             }
-            if (cache_saved) {
-                emit_log("新版本校准成功! RVA=0x%llX (已自动缓存)，请重启一次游戏即可立即生效",
-                         (unsigned long long)cal.uncensor_rva);
+            if (!cache_saved) {
+                emit_log("[警告] 游戏版本识别完成，缓存写盘失败。请保持后台运行，完全退出游戏后重开");
+            } else if (extra_pending) {
+                emit_log("[警告] 游戏版本识别完成，基本信息已保存，扩展信息暂未保存。请完全退出游戏后重开");
             } else {
-                emit_log("新版本校准成功! RVA=0x%llX（警告: 缓存写盘失败，请重启游戏生效；重开后台后可能需重新校准）",
-                         (unsigned long long)cal.uncensor_rva);
+                emit_log("游戏版本识别完成，已自动缓存。请完全退出游戏，再从战网启动");
             }
         } else if (!cal_ok) {
-            emit_log("新版本自动校准失败: %s", cal.error[0] ? cal.error : "未知错误");
+            emit_log("游戏版本识别失败，原因是 %s", cal.error[0] ? cal.error : "未知错误");
         }
         broadcast_state();
         return;
@@ -773,18 +795,16 @@ void run_uncensor_target_with_ops(
                  cnwow_flavor_name(flavor), pid, (unsigned long long)rep.late_intercepts);
     }
 
-    /* Flush any deferred dirty in-memory cache records without delaying Phase 1 pin */
-    bool flush_pending = false;
+    /* Retry deferred saves once on a warm launch. Never block initial handling,
+     * never publish an auxiliary file ahead of its primary file. */
     pthread_mutex_lock(&g_lock);
-    flush_pending = g_cache_dirty;
+    bool main_dirty = g_cache_dirty;
     pthread_mutex_unlock(&g_lock);
-    if (flush_pending) {
-        (void)sync_and_persist_offsets_ex(
-            cache_dir, cache_file, cache_uid,
-            ops->cache_read, ops->cache_write,
-            false, NULL, 0, 0, NULL, NULL
-        );
-    }
+    bool main_ok = !main_dirty || sync_and_persist_offsets_ex(
+        cache_dir, cache_file, cache_uid, ops->cache_read, ops->cache_write,
+        false, NULL, 0, 0, NULL, NULL);
+    bool extra_ok = main_ok && retry_pending_sidecar(ops, cache_dir, cache_uid);
+    if ((main_dirty && main_ok) || extra_ok) broadcast_state();
 }
 
 static void *uncensor_worker(void *arg) {
@@ -1090,9 +1110,8 @@ void *retail_thread(void *arg) {
                         sc.bound_cvar_ptr_rva = main_c;
                         sc.cxa_guard_rva = prev_guard;
                         sc.locale_db_rva = resolved_rva;
-                        sc_wrote = sync_and_persist_sidecar_at_ex(
-                            CACHE_DIR, SIDECAR_FILE, default_cache_required_uid(),
-                            NULL, NULL, &sc, &sc_accepted, NULL);
+                        sc_wrote = save_background_sidecar(CACHE_DIR, SIDECAR_FILE,
+                                                           default_cache_required_uid(), &sc, &sc_accepted);
                     }
                     if (sc_wrote) {
                         emit_log("正式服载入界面 (PID %d): 已自动补齐并保存 g_LocaleDB 锚点 0x%llX (%.1f ms)",
