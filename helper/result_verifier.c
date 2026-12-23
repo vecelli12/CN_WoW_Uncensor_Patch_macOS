@@ -219,6 +219,35 @@ static bool hit_sets_have_desc_mismatch(const rv_hit_set_t *expected, const rv_h
     return false;
 }
 
+/* The production budget is much smaller (64 nodes, 120 s). Saturate
+ * diagnostic counters rather than wrapping or affecting verification. */
+static uint32_t log_count(uint64_t n) {
+    return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+}
+
+static void record_retail_scan(retail_scan_log_t *log, const cnwow_retail_direct_t *res) {
+    log->attempts = log_count((uint64_t)log->attempts + 1);
+    log->nodes = log_count(res->nodes_visited);
+    log->bytes = log_count(res->bytes_read);
+    log->child_errors = log_count(res->child_read_failures);
+    log->child_short = log_count(res->child_short_reads);
+    log->page_clamps = log_count(res->child_page_end_clamps);
+    log->gap = res->capture_gap;
+    log->truncated = res->truncated;
+    log->root_short = res->root_short_read;
+    log->bucket_error = res->dependent_read_failed;
+    cnwow_retail_checks_t *t = &log->totals;
+    const cnwow_retail_checks_t *c = &res->checks;
+    t->candidates = log_count((uint64_t)t->candidates + c->candidates);
+    t->nonzero_tail_matches = log_count((uint64_t)t->nonzero_tail_matches + c->nonzero_tail_matches);
+    for (int i = 0; i < 3; i++) {
+        t->read_errors[i] = log_count((uint64_t)t->read_errors[i] + c->read_errors[i]);
+        t->bad_counts[i] = log_count((uint64_t)t->bad_counts[i] + c->bad_counts[i]);
+        t->reserved[i] = log_count((uint64_t)t->reserved[i] + c->reserved[i]);
+        t->bad_records[i] = log_count((uint64_t)t->bad_records[i] + c->bad_records[i]);
+    }
+}
+
 retail_evt_t retail_apply_direct_result(
     tracked_proc_t *p,
     retail_plan_t plan,
@@ -228,15 +257,6 @@ retail_evt_t retail_apply_direct_result(
 ) {
     if (out_broadcast) *out_broadcast = false;
     if (!p || !res) return RETAIL_EVT_NONE;
-
-    p->retail_scan_attempts++;
-    p->retail_last_nodes = res->nodes_visited;
-    p->retail_last_bytes = res->bytes_read;
-    p->retail_last_cfail = res->child_read_failures;
-    p->retail_last_cshort = res->child_short_reads;
-    p->retail_last_gap = res->capture_gap;
-    p->retail_last_rshort = res->root_short_read;
-    p->retail_last_dfail = res->dependent_read_failed;
 
     /* R44: Revoked session must never advance or confirm */
     if (p->session_revoked) {
@@ -253,6 +273,7 @@ retail_evt_t retail_apply_direct_result(
         return RETAIL_EVT_NONE;
     }
 
+    record_retail_scan(&p->retail_log, res);
     uint64_t since_first = (p->retail_first_match_ms > 0 && done_ms >= p->retail_first_match_ms)
                                ? (done_ms - p->retail_first_match_ms)
                                : 0ULL;

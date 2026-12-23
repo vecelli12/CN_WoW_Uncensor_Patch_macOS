@@ -939,6 +939,7 @@ void retail_format_give_up_log(
     bool anchor_failed,
     bool write_failed,
     bool conflict,
+    const retail_scan_log_t *scan,
     char *buf,
     size_t cap
 ) {
@@ -956,9 +957,19 @@ void retail_format_give_up_log(
                  "正式服载入界面 (PID %d): g_LocaleDB 运行时表检测到结果冲突（未尝试写入），已停止监听",
                  pid);
     } else {
+        const retail_scan_log_t empty = {0};
+        if (!scan) scan = &empty;
+        const cnwow_retail_checks_t *c = &scan->totals;
         snprintf(buf, cap,
-                 "正式服载入界面 (PID %d): 2分钟内 g_LocaleDB 未出现运行时解析表（反和谐不受影响），已停止监听",
-                 pid);
+                 "正式服载入界面 (PID %d): 2分钟内未匹配到 g_LocaleDB 运行时解析表（反和谐不受影响），已停止监听 "
+                 "[扫描=%u次,末次节点=%u,读=%uB,缺口=%d,截断=%d,根短=%d,子短=%u,子错=%u,页尾钳位=%u,桶错=%d"
+                 " | 累计候选=%u,读错=%u/%u/%u,空槽不符=%u/%u/%u,保留键=%u/%u/%u,记录不符=%u/%u/%u]",
+                 pid, scan->attempts, scan->nodes, scan->bytes, scan->gap, scan->truncated,
+                 scan->root_short, scan->child_short, scan->child_errors, scan->page_clamps, scan->bucket_error,
+                 c->candidates, c->read_errors[0], c->read_errors[1], c->read_errors[2],
+                 c->bad_counts[0], c->bad_counts[1], c->bad_counts[2],
+                 c->reserved[0], c->reserved[1], c->reserved[2],
+                 c->bad_records[0], c->bad_records[1], c->bad_records[2]);
     }
 }
 
@@ -979,14 +990,7 @@ void *retail_thread(void *arg) {
         bool gave_up_anchor_failed[MAX_PROCS];
         bool gave_up_write_failed[MAX_PROCS];
         bool gave_up_conflict[MAX_PROCS];
-        uint64_t gave_up_attempts[MAX_PROCS];
-        uint64_t gave_up_nodes[MAX_PROCS];
-        uint64_t gave_up_bytes[MAX_PROCS];
-        uint64_t gave_up_cfail[MAX_PROCS];
-        uint64_t gave_up_cshort[MAX_PROCS];
-        bool gave_up_gap[MAX_PROCS];
-        bool gave_up_rshort[MAX_PROCS];
-        bool gave_up_dfail[MAX_PROCS];
+        retail_scan_log_t gave_up_logs[MAX_PROCS];
         int ngave = 0;
 
         bool any_urgent = false;
@@ -1008,14 +1012,7 @@ void *retail_thread(void *arg) {
                 gave_up_anchor_failed[ngave] = g_procs[i].retail_anchor_failed;
                 gave_up_write_failed[ngave] = g_procs[i].retail_write_failed;
                 gave_up_conflict[ngave] = g_procs[i].retail_conflict;
-                gave_up_attempts[ngave] = g_procs[i].retail_scan_attempts;
-                gave_up_nodes[ngave] = g_procs[i].retail_last_nodes;
-                gave_up_bytes[ngave] = g_procs[i].retail_last_bytes;
-                gave_up_cfail[ngave] = g_procs[i].retail_last_cfail;
-                gave_up_cshort[ngave] = g_procs[i].retail_last_cshort;
-                gave_up_gap[ngave] = g_procs[i].retail_last_gap;
-                gave_up_rshort[ngave] = g_procs[i].retail_last_rshort;
-                gave_up_dfail[ngave] = g_procs[i].retail_last_dfail;
+                gave_up_logs[ngave] = g_procs[i].retail_log;
                 ngave++;
             } else if (plan == RETAIL_PLAN_RESOLVE_ANCHOR ||
                        plan == RETAIL_PLAN_PATCH ||
@@ -1042,23 +1039,11 @@ void *retail_thread(void *arg) {
 
         if (ngave > 0) {
             for (int i = 0; i < ngave; i++) {
-                char msg[256];
+                char msg[LOG_MESSAGE_CAP];
                 retail_format_give_up_log(gave_up_pids[i], gave_up_anchor_failed[i],
-                                          gave_up_write_failed[i], gave_up_conflict[i], msg, sizeof(msg));
-                if (!gave_up_anchor_failed[i] && !gave_up_write_failed[i] && !gave_up_conflict[i]) {
-                    emit_log("%s [扫描=%llu次, 节点=%llu, 读=%.1fKB, 缺口=%d, 根短=%d, 子短=%llu, 子错=%llu, 桶错=%d]",
-                             msg,
-                             (unsigned long long)gave_up_attempts[i],
-                             (unsigned long long)gave_up_nodes[i],
-                             (double)gave_up_bytes[i] / 1024.0,
-                             gave_up_gap[i] ? 1 : 0,
-                             gave_up_rshort[i] ? 1 : 0,
-                             (unsigned long long)gave_up_cshort[i],
-                             (unsigned long long)gave_up_cfail[i],
-                             gave_up_dfail[i] ? 1 : 0);
-                } else {
-                    emit_log("%s", msg);
-                }
+                                          gave_up_write_failed[i], gave_up_conflict[i],
+                                          &gave_up_logs[i], msg, sizeof(msg));
+                emit_log("%s", msg);
             }
             broadcast_state();
         }
@@ -1161,6 +1146,7 @@ void *retail_thread(void *arg) {
 
             double kb = (double)res.bytes_read / 1024.0;
             double ms = (double)res.elapsed_us / 1000.0;
+            const char *tail_note = res.checks.nonzero_tail_matches ? "，匹配含非零空槽尾值" : "";
             switch (evt) {
                 case RETAIL_EVT_WRITE_FAILED:
                     emit_log("警告: 正式服载入界面 g_LocaleDB 写入失败 (PID %d, 失败=%d, %.2f ms)",
@@ -1172,12 +1158,12 @@ void *retail_thread(void *arg) {
                     break;
                 case RETAIL_EVT_PATCHED:
                     if (res.patched > 0) {
-                        emit_log("正式服载入界面 (PID %d): g_LocaleDB 直达修改 %d 处 → %d.0 (读取 %.1f KB / %llu 节点, %.2f ms，1.5 秒后复核稳定…)",
+                        emit_log("正式服载入界面 (PID %d): g_LocaleDB 直达修改 %d 处 → %d.0 (读取 %.1f KB / %llu 节点, %.2f ms%s，1.5 秒后复核稳定…)",
                                  todo_pid[i], res.patched, disp_ver, kb,
-                                 (unsigned long long)res.nodes_visited, ms);
+                                 (unsigned long long)res.nodes_visited, ms, tail_note);
                     } else {
-                        emit_log("正式服载入界面 (PID %d): g_LocaleDB 已确认为 %d.0 (%d 处无需修改, 读取 %.1f KB, %.2f ms，1.5 秒后复核稳定…)",
-                                 todo_pid[i], disp_ver, res.matched, kb, ms);
+                        emit_log("正式服载入界面 (PID %d): g_LocaleDB 已确认为 %d.0 (%d 处无需修改, 读取 %.1f KB, %.2f ms%s，1.5 秒后复核稳定…)",
+                                 todo_pid[i], disp_ver, res.matched, kb, ms, tail_note);
                     }
                     break;
                 case RETAIL_EVT_CONFIRM_REARMED:
@@ -1190,10 +1176,10 @@ void *retail_thread(void *arg) {
                     }
                     break;
                 case RETAIL_EVT_CONFIRM_DONE:
-                    emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核稳定 (%d 处 = %d.0, 读取 %.1f KB / %llu 节点, 页尾钳位=%llu, %.2f ms)，已完成",
+                    emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核稳定 (%d 处 = %d.0, 读取 %.1f KB / %llu 节点, 页尾钳位=%llu, %.2f ms%s)，已完成",
                              todo_pid[i], res.matched, disp_ver, kb,
                              (unsigned long long)res.nodes_visited,
-                             (unsigned long long)res.child_page_end_clamps, ms);
+                             (unsigned long long)res.child_page_end_clamps, ms, tail_note);
                     break;
                 case RETAIL_EVT_CONFIRM_UNVERIFIED:
                     emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核未完整确认 (匹配=%d, 缺口=%d, 截断=%d, 根短读=%d, 依赖读错=%d, 子读错=%llu, 子短读=%llu, 页尾钳位=%llu)，已停止监听",

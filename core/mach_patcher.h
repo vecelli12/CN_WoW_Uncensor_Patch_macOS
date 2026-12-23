@@ -476,6 +476,17 @@ typedef struct {
     uint32_t hop_offs[4];
 } cnwow_retail_bfs_hit_t;
 
+/* One candidate per complete header. Count only its first rejected check,
+ * by column (0..2). No addresses or slot contents in diagnostic counters. */
+typedef struct {
+    uint32_t candidates;
+    uint32_t read_errors[3];
+    uint32_t bad_counts[3];
+    uint32_t reserved[3];
+    uint32_t bad_records[3];
+    uint32_t nonzero_tail_matches; /* full matches that EMPTY8 would have missed */
+} cnwow_retail_checks_t;
+
 typedef struct {
     cnwow_retail_bfs_hit_t items[CNWOW_RETAIL_BFS_MAX_HITS];
     int count;
@@ -493,6 +504,7 @@ typedef struct {
     uint64_t vm_read_calls;
     uint64_t vm_read_failures;
     uint64_t elapsed_us;
+    cnwow_retail_checks_t checks;
 } cnwow_retail_bfs_result_t;
 
 typedef struct {
@@ -519,6 +531,7 @@ typedef struct {
     uint64_t nodes_visited;
     uint64_t bytes_read;
     uint64_t elapsed_us;
+    cnwow_retail_checks_t checks;
 } cnwow_retail_direct_t;
 
 void cnwow_retail_bfs_walk_with_boundary(

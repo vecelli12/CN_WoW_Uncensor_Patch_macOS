@@ -101,7 +101,7 @@ void broadcast_line_locked(const char *line) {
 }
 
 void emit_log(const char *fmt, ...) {
-    char msg[512];
+    char msg[LOG_MESSAGE_CAP];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);

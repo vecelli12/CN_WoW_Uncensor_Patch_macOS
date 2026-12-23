@@ -23,7 +23,8 @@ static const uint8_t PAIR_65[8]  = { 0x06,0,0,0, 0x05,0,0,0 };
 static const uint8_t PAIR_84[8]  = { 0x08,0,0,0, 0x04,0,0,0 };
 static const uint8_t PAIR_91[8]  = { 0x09,0,0,0, 0x01,0,0,0 };
 static const uint8_t PAIR_161[8] = { 0x10,0,0,0, 0x01,0,0,0 };
-static const uint8_t EMPTY8[8]   = { 0xFE,0xFF,0xFF,0xFF, 0x00,0x00,0x00,0x00 };
+#define EMPTY_KEY   0xfffffffeu
+#define DELETED_KEY 0xffffffffu
 
 static uint64_t retail_monotonic_us(void) {
     struct timespec ts;
@@ -46,20 +47,47 @@ static cnwow_vm_boundary_t retail_task_boundary_adapter(void *ctx, uint64_t next
     return cnwow_vm_query_page_boundary(*(const mach_port_t *)ctx, next_page_addr);
 }
 
-static inline bool is_empty_bucket8(const uint8_t *p) {
-    return memcmp(p, EMPTY8, 8) == 0;
+/* Slots may be unaligned. Only the key identifies an unused slot. */
+static inline uint32_t slot_word(const uint8_t *p) {
+    uint32_t word;
+    memcpy(&word, p, sizeof(word));
+    return word;
 }
 
 static inline bool is_valid_map_cap(uint64_t cap) {
     return (cap == 8ULL || cap == 16ULL || cap == 32ULL || cap == 64ULL);
 }
 
-static size_t map_count_empty(const uint8_t *buckets, size_t cap) {
+static bool read_checked_map(cnwow_vm_read_fn_t read_fn, void *ctx, uint64_t ptr,
+                             uint8_t *buckets, size_t cap, size_t count, unsigned column,
+                             bool *nonzero_tail, cnwow_retail_bfs_result_t *stats) {
+    stats->vm_read_calls++;
+    if (!read_fn(ctx, ptr, buckets, cap * 8u)) {
+        stats->vm_read_failures++;
+        stats->dependent_read_failures++;
+        stats->checks.read_errors[column]++;
+        return false;
+    }
+    stats->bytes_read += cap * 8u;
     size_t empty = 0;
     for (size_t i = 0; i < cap; i++) {
-        if (is_empty_bucket8(buckets + i * 8u)) empty++;
+        const uint8_t *slot = buckets + i * 8u;
+        uint32_t key = slot_word(slot);
+        if (key == DELETED_KEY) {
+            stats->checks.reserved[column]++;
+            return false;
+        }
+        if (key == EMPTY_KEY) {
+            empty++;
+            /* Diagnostics only. Never interpret this value as a record. */
+            if (slot_word(slot + 4) != 0) *nonzero_tail = true;
+        }
     }
-    return empty;
+    if (empty != cap - count) {
+        stats->checks.bad_counts[column]++;
+        return false;
+    }
+    return true;
 }
 
 static bool map_has_slot_pair(const uint8_t *buckets, size_t cap, const uint8_t pair[8]) {
@@ -81,7 +109,7 @@ static bool verify_retail_desc_with_reader(
     uint32_t *out_cur_val,
     cnwow_retail_bfs_result_t *stats
 ) {
-    if (!read_fn || p + 0x70u > size) return false;
+    if (!read_fn || !stats || p + 0x70u > size) return false;
 
     uint32_t lf0 = 0, lf1 = 0, lf2 = 0;
     memcpy(&lf0, buf + p + 0x00u, 4);
@@ -109,59 +137,43 @@ static bool verify_retail_desc_with_reader(
     if (!cnwow_int_is_valid_user_ptr(ptr0) || !cnwow_int_is_valid_user_ptr(ptr1) || !cnwow_int_is_valid_user_ptr(ptr2)) return false;
     if (ptr0 == ptr1 || ptr0 == ptr2 || ptr1 == ptr2) return false;
 
-    uint8_t b0[64 * 8], b1[64 * 8], b2[64 * 8];
-    if (stats) stats->vm_read_calls++;
-    if (!read_fn(read_ctx, ptr0, b0, (size_t)cap0 * 8u)) {
-        if (stats) {
-            stats->vm_read_failures++;
-            stats->dependent_read_failures++;
-        }
+    stats->checks.candidates++;
+    bool nonzero_tail = false;
+    uint8_t buckets[64 * 8];
+    if (!read_checked_map(read_fn, read_ctx, ptr0, buckets, cap0, cnt0, 0, &nonzero_tail, stats))
         return false;
-    }
-    if (stats) stats->bytes_read += cap0 * 8ULL;
-    if (map_count_empty(b0, (size_t)cap0) != (size_t)(cap0 - cnt0)) return false;
 
     int hit_slot = -1;
     uint32_t cur = 0;
-    for (size_t s = 0; s < (size_t)cap0; s++) {
-        if (is_empty_bucket8(b0 + s * 8u)) continue;
-        uint32_t k = 0, v = 0;
-        memcpy(&k, b0 + s * 8u, 4);
-        memcpy(&v, b0 + s * 8u + 4u, 4);
-        if (k == 6u && v <= RETAIL_MAX_EXPANSION) {
-            if (hit_slot >= 0) return false; /* ambiguous duplicate key 6 */
-            hit_slot = (int)s;
-            cur = v;
+    for (size_t s = 0; s < cap0; s++) {
+        const uint8_t *slot = buckets + s * 8u;
+        if (slot_word(slot) != 6u) continue;
+        cur = slot_word(slot + 4);
+        if (hit_slot >= 0 || cur > RETAIL_MAX_EXPANSION) {
+            stats->checks.bad_records[0]++;
+            return false;
         }
+        hit_slot = (int)s;
     }
-    if (hit_slot < 0) return false;
-
-    if (stats) stats->vm_read_calls++;
-    if (!read_fn(read_ctx, ptr1, b1, (size_t)cap1 * 8u)) {
-        if (stats) {
-            stats->vm_read_failures++;
-            stats->dependent_read_failures++;
-        }
+    if (hit_slot < 0) {
+        stats->checks.bad_records[0]++;
         return false;
     }
-    if (stats) stats->bytes_read += cap1 * 8ULL;
-    if (map_count_empty(b1, (size_t)cap1) != (size_t)(cap1 - cnt1)) return false;
-    if (!map_has_slot_pair(b1, (size_t)cap1, PAIR_161) ||
-        !map_has_slot_pair(b1, (size_t)cap1, PAIR_91)) return false;
 
-    if (stats) stats->vm_read_calls++;
-    if (!read_fn(read_ctx, ptr2, b2, (size_t)cap2 * 8u)) {
-        if (stats) {
-            stats->vm_read_failures++;
-            stats->dependent_read_failures++;
-        }
+    if (!read_checked_map(read_fn, read_ctx, ptr1, buckets, cap1, cnt1, 1, &nonzero_tail, stats))
+        return false;
+    if (!map_has_slot_pair(buckets, cap1, PAIR_161) || !map_has_slot_pair(buckets, cap1, PAIR_91)) {
+        stats->checks.bad_records[1]++;
         return false;
     }
-    if (stats) stats->bytes_read += cap2 * 8ULL;
-    if (map_count_empty(b2, (size_t)cap2) != (size_t)(cap2 - cnt2)) return false;
-    if (!map_has_slot_pair(b2, (size_t)cap2, PAIR_84) ||
-        !map_has_slot_pair(b2, (size_t)cap2, PAIR_65)) return false;
+    if (!read_checked_map(read_fn, read_ctx, ptr2, buckets, cap2, cnt2, 2, &nonzero_tail, stats))
+        return false;
+    if (!map_has_slot_pair(buckets, cap2, PAIR_84) || !map_has_slot_pair(buckets, cap2, PAIR_65)) {
+        stats->checks.bad_records[2]++;
+        return false;
+    }
 
+    if (nonzero_tail) stats->checks.nonzero_tail_matches++;
     if (out_val_addr) *out_val_addr = ptr0 + (uint64_t)hit_slot * 8ULL + 4ULL;
     if (out_desc_addr) *out_desc_addr = buf_va + (uint64_t)p;
     if (out_cur_val) *out_cur_val = cur;
@@ -467,6 +479,7 @@ int cnwow_patch_retail_locale_direct_ex(
     out->child_read_failures = bfs.child_read_failures;
     out->child_short_reads = bfs.child_short_reads;
     out->child_page_end_clamps = bfs.child_page_end_clamps;
+    out->checks = bfs.checks;
     out->matched = bfs.count;
     out->hit_count = (bfs.count <= CNWOW_RETAIL_BFS_MAX_HITS) ? bfs.count : CNWOW_RETAIL_BFS_MAX_HITS;
     for (int i = 0; i < out->hit_count; i++) {

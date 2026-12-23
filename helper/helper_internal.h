@@ -26,6 +26,7 @@
 #define MAX_PROCS                  16
 #define MAX_OFFSETS                64
 #define LOG_RING_CAP               50
+#define LOG_MESSAGE_CAP            512
 #define LOG_ENTRY_CAP              560
 #define CLIENT_INBUF_CAP           1024
 #define CLIENT_OUTBUF_CAP          32768
@@ -179,6 +180,14 @@ typedef struct {
     bool stop_immediately;
 } rv_contract_output_t;
 
+/* Captured by value while holding g_lock, formatted after unlock. */
+typedef struct {
+    uint32_t attempts;
+    uint32_t nodes, bytes, child_errors, child_short, page_clamps; /* last scan */
+    bool gap, truncated, root_short, bucket_error;
+    cnwow_retail_checks_t totals; /* candidate checks across this instance */
+} retail_scan_log_t;
+
 typedef struct {
     pid_t pid;
     uint64_t start_time_us;
@@ -227,14 +236,7 @@ typedef struct {
     rv_stability_state_t retail_stability;
     rv_hit_set_t retail_expected_set; /* R44: per-session baseline hit identities */
     uint64_t retail_set_gen;          /* R44: baseline generation counter */
-    uint64_t retail_scan_attempts;    /* diagnostic telemetry for 2-min give-up root-cause visibility */
-    uint64_t retail_last_nodes;
-    uint64_t retail_last_bytes;
-    uint64_t retail_last_cfail;
-    uint64_t retail_last_cshort;
-    bool retail_last_gap;
-    bool retail_last_rshort;
-    bool retail_last_dfail;
+    retail_scan_log_t retail_log;
 } tracked_proc_t;
 
 typedef struct {
@@ -614,6 +616,7 @@ void retail_format_give_up_log(
     bool anchor_failed,
     bool write_failed,
     bool conflict,
+    const retail_scan_log_t *scan,
     char *buf,
     size_t cap
 );

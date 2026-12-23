@@ -34,7 +34,10 @@ func testReadyAndUpgradeDetection() {
     check(SemVer.parse("3.0.0")! < SemVer.parse("3.1.0")!, "3.0.0 < 3.1.0")
     check(SemVer.parse("bad-ver") == nil && SemVer.parse("") == nil, "invalid SemVer returns nil")
 
-    for newerVer in ["3.0.2-rc.1", "3.0.2", "3.1.0", "4.0.0"] {
+    // Keep future versions ahead of the app when its own patch number changes.
+    let current = SemVer.parse(kExpectedHelperVer)!
+    let nextPatch = "\(current.major).\(current.minor).\(current.patch + 1)"
+    for newerVer in [nextPatch + "-rc.1", nextPatch, "\(current.major).\(current.minor + 1).0", "\(current.major + 1).0.0"] {
         var stNewer = HelperState()
         _ = HelperClient.parseProtocolLine("READY\tpid=1234\tsip=1\tdaemon=1\tver=\(newerVer)\tenabled=1", into: &stNewer)
         check(stNewer.daemonVersionRelation == .newer && stNewer.isDaemonNewer && !stNewer.isDaemonOutdated,
@@ -4241,6 +4244,17 @@ func testDiagnosticsReleaseLinksAndExternalDrivePrecheck() {
         check(!report.contains(forbidden), "C31/C44 full report leaked '\(forbidden)'")
     }
 
+    // Timeout detail must survive redaction, without an accidental error tone or raw PID.
+    let retailTimeout = "正式服载入界面 (PID 87904): 2分钟内未匹配到 g_LocaleDB 运行时解析表（反和谐不受影响），已停止监听 [扫描=2次,末次节点=22,读=22656B,缺口=0,截断=0,根短=0,子短=0,子错=0,页尾钳位=1,桶错=0 | 累计候选=2,读错=0/0/0,空槽不符=0/1/0,保留键=0/0/0,记录不符=0/1/0]"
+    let timeoutReport = DiagnosticsBuilder.buildReport(
+        state: st, cachedLocalSIP: .allowed, daemonInstalled: true,
+        macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [retailTimeout])
+    check(!timeoutReport.contains("87904") &&
+          timeoutReport.contains(retailTimeout.replacingOccurrences(of: "PID 87904", with: "PID=<redacted>")),
+          "Retail timeout columns and byte counts survive redaction")
+    check(LogWindowView.colorForLine(retailTimeout) == LogWindowView.colorForLine("普通日志"),
+          "Retail timeout keeps its neutral tone")
+
     // 2. Static ReleaseLinks (zero URLSession / zero outbound API fetch)
     check(ReleaseLinks.releasesPageURL == "https://github.com/vecelli12/CN_WoW_Uncensor_Patch_macOS/releases",
           "static GitHub releases page constant verified")
@@ -4523,7 +4537,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
               SemVer.parse("3.0.0-rc.1")! < SemVer.parse("3.0.0")!,
               "R27 SemVer multi-token prerelease precedence")
 
-        for oldPreVer in ["3.0.0-alpha.1", "3.0.0-alpha.1.1", "3.0.0-beta.1", "3.0.0-beta.2", "3.0.0-beta.3", "3.0.0-rc.1", "3.0.0", "3.0.1-alpha.1", "3.0.1-rc.1", "3.0.1-rc.2"] {
+        for oldPreVer in ["3.0.0-alpha.1", "3.0.0-alpha.1.1", "3.0.0-beta.1", "3.0.0-beta.2", "3.0.0-beta.3", "3.0.0-rc.1", "3.0.0", "3.0.1-alpha.1", "3.0.1-rc.1", "3.0.1-rc.2", "3.0.2-rc.1"] {
             var stOldAlpha = HelperState()
             _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(oldPreVer)\tenabled=1\tproto=2\tepoch=50\tcaps=inst_v1", into: &stOldAlpha)
             check(stOldAlpha.daemonVersionRelation == .older && stOldAlpha.isDaemonOutdated,
@@ -4532,7 +4546,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
             check(dOld.controlsState(installed: true).primaryAction == .update, "R27 old \(oldPreVer) offers .update")
         }
 
-        for (version, build) in [("3.0.0", 3100), ("3.0.1-rc.1", 3101)] {
+        for (version, build) in [("3.0.0", 3100), ("3.0.1-rc.1", 3101), ("3.0.1", 3102)] {
             var prior = HelperState()
             _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(version)\tbuild=\(build)\tenabled=1\tproto=2\tepoch=50\tcaps=inst_v1", into: &prior)
             var session = DaemonLifecycleSession()

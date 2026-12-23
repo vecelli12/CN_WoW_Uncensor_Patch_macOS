@@ -637,6 +637,117 @@ static void *dim2_adversarial_cvar_thread(void *arg) {
     return NULL;
 }
 
+/* The same 22 full nodes + 2 bucket reads round to 22.1 KiB for two
+ * different causes. Exercise the real walker without any game process. */
+static bool test_retail_slots(void) {
+    uint8_t memory[32 * 1024] = {0};
+    bfs_arena_t a = { 0x7C40000000ULL, memory, sizeof(memory) };
+    uint8_t *desc = memory + 1024 + 0x98;
+    uint8_t *table[] = {memory + 2048, memory + 2112, memory + 2176};
+    write_u64(memory + 0x58, a.base_va + 1024);
+    for (unsigned j = 0; j < 20; j++)
+        write_u64(memory + 0x100 + 8*j, a.base_va + 4096 + 1024*j);
+    setup_desc_array(desc, a.base_va + 2048, a.base_va + 2112, a.base_va + 2176, 0);
+    setup_b1_table(table[0], 3, 6);
+    setup_b2_table(table[1], true);
+    setup_b3_table(table[2]);
+    cnwow_retail_bfs_result_t r;
+    const uint32_t tails[] = {0xDEADBEEFu, 0x12345678u, 1u};
+    unsigned accepted = 0, tested = 0;
+    bool ok = true;
+    for (unsigned i = 0; i < 3; i++) {
+        for (unsigned j = 0; j < 8; j++) {
+            uint8_t *slot = table[i] + j*8;
+            if (read_u32(slot) != 0xfffffffeu) continue;
+            tested++;
+            write_u32(slot + 4, tails[i]);
+            cnwow_retail_bfs_walk_with_boundary(bfs_arena_read, bfs_arena_boundary, &a,
+                                               a.base_va, 1, 64, 1024, &r);
+            if (r.count == 1 && r.items[0].val_addr == a.base_va + 2048 + 28 &&
+                r.items[0].cur_val == 6 && r.vm_read_calls == 25 &&
+                r.checks.nonzero_tail_matches == 1 && r.checks.candidates == 1 &&
+                r.nodes_visited == 22 && r.bytes_read == 22*1024 + 192) accepted++;
+            write_u32(slot + 4, 0);
+        }
+    }
+    /* Simultaneous nonzero padding in all three maps. */
+    for (unsigned i = 0; i < 3; i++) write_u32(table[i] + 60, tails[i]);
+    cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &a, a.base_va, 1, 64, 1024, &r);
+    bool combined = (r.count == 1 && r.vm_read_calls == 25 && r.checks.nonzero_tail_matches == 1);
+    for (unsigned i = 0; i < 3; i++) write_u32(table[i] + 60, 0);
+    /* Empty count correct, required sibling missing. */
+    setup_b2_table(table[1], false);
+    cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &a, a.base_va, 1, 64, 1024, &r);
+    bool sibling = r.count == 0 && r.bytes_read == 22*1024 + 128;
+    setup_b2_table(table[1], true);
+    /* Check duplicates including one out-of-range value, keeping count consistent. */
+    write_u64(desc + 0x18, 2);
+    write_u32(table[0], 6);
+    for (unsigned v = 11; v <= 12; ++v) {
+        write_u32(table[0] + 4, v);
+        cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &a, a.base_va, 1, 64, 1024, &r);
+        ok &= r.count == 0;
+    }
+    write_u64(desc + 0x18, 1);
+    setup_b1_table(table[0], 3, 6);
+    /* Replacing an occupied, non-required record must not hide a reserved marker. */
+    write_u32(table[2] + 8, UINT32_MAX);
+    cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &a, a.base_va, 1, 64, 1024, &r);
+    bool reserved = r.count == 0;
+    /* All four rejection classes stop at the first failed column, even if
+     * a preceding column had nonzero unused bytes. Reuse r to check reset. */
+    setup_b3_table(table[2]);
+    bool counters = true;
+    const unsigned required[] = {3, 4, 0};
+    for (unsigned i = 0; i < 3; ++i) {
+        for (unsigned t = 0; t < 4; ++t) {
+            uint8_t *key = table[i] + 8 * required[i];
+            uint32_t saved = read_u32(key);
+            size_t full_size = a.size;
+            if (i) write_u32(table[i-1] + 60, 1);
+            if (t == 0) a.size = (size_t)(table[i] - memory);
+            if (t == 1) write_u32(table[i] + 56, 42);
+            if (t == 2) write_u32(key, UINT32_MAX);
+            if (t == 3) write_u32(key, 99);
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &a, a.base_va, 1, 64, 1024, &r);
+            counters &= r.count == 0 && r.checks.candidates == 1 &&
+                        r.checks.nonzero_tail_matches == 0 && r.dependent_read_failures == (t == 0);
+            for (unsigned k = 0; k < 3; k++) {
+                counters &= r.checks.read_errors[k] == (k == i && t == 0) &&
+                            r.checks.bad_counts[k] == (k == i && t == 1) &&
+                            r.checks.reserved[k] == (k == i && t == 2) &&
+                            r.checks.bad_records[k] == (k == i && t == 3);
+            }
+            if (i) write_u32(table[i-1] + 60, 0);
+            a.size = full_size;
+            write_u32(table[i] + 56, 0xfffffffeu);
+            write_u32(key, saved);
+        }
+    }
+    /* Also remove the second mandatory record from each sibling. */
+    for (unsigned i = 1; i < 3; i++) {
+        uint8_t *key = table[i] + (i == 1 ? 40 : 24);
+        uint32_t saved = read_u32(key);
+        write_u32(key, 99);
+        cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &a, a.base_va, 1, 64, 1024, &r);
+        counters &= r.count == 0 && r.checks.bad_records[i] == 1;
+        write_u32(key, saved);
+    }
+    write_u32(table[0] + 28, 12);
+    cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &a, a.base_va, 1, 64, 1024, &r);
+    counters &= r.count == 0 && r.checks.bad_records[0] == 1;
+    write_u32(table[0] + 28, 11);
+    cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &a, a.base_va, 1, 64, 1024, &r);
+    counters &= r.count == 1 && r.checks.nonzero_tail_matches == 0 && !r.checks.bad_records[0];
+    write_u64(desc + 0x08, 7); /* Ineligible header never counts as a candidate. */
+    cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &a, a.base_va, 1, 64, 1024, &r);
+    counters &= r.count == 0 && r.checks.candidates == 0;
+    printf("[Test 4c Checks] columns=3 causes=4 counters=%d\n", counters);
+    printf("[Test 4c Retail slots] single=%u/%u combined=%d missing-rejected=%d duplicate-rejected=%d reserved-rejected=%d\n",
+           accepted, tested, combined, sibling, ok, reserved);
+    return tested == 15 && accepted == tested && combined && sibling && ok && reserved && counters;
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1226,6 +1337,25 @@ int main(int argc, char **argv) {
                 int p1 = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &rbin, ldb_rva, 11, &d1);
                 int p2 = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &rbin, ldb_rva, 11, &d2);
 
+                /* Only our own fixture. The bad sibling stays untouched, and
+                 * padding in all three maps survives both patch and recheck. */
+                write_u32(sb1 + 60, 6);
+                write_u32(sb1 + 4, 0xdeadbeefu);
+                write_u32(sb2 + 4, 0x12345678u);
+                write_u32(sb3 + 60, 1);
+                cnwow_retail_direct_t dirty, recheck;
+                int n = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &rbin, ldb_rva, 11, &dirty);
+                int n2 = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &rbin, ldb_rva, 11, &recheck);
+                if (n != 1 || dirty.matched != 1 || dirty.checks.nonzero_tail_matches != 1 ||
+                    dirty.checks.bad_records[1] != 1 || dirty.checks.candidates != 2 ||
+                    n2 != 0 || recheck.already_target != 1 || recheck.checks.nonzero_tail_matches != 1 ||
+                    read_u32(sb1 + 60) != 11 || read_u32(sb1_bad + 28) != 6 ||
+                    read_u32(sb1 + 4) != 0xdeadbeefu || read_u32(sb2 + 4) != 0x12345678u ||
+                    read_u32(sb3 + 60) != 1) {
+                    printf("  FAIL Test 4b unused slot values or adjacent candidate changed\n");
+                    fails++;
+                }
+
                 /* Negative: mismatched UUID & out-of-__DATA RVA must fail closed with capture_gap=1 & 0 writes */
                 write_u32(sb1 + 60, 6);
                 cnwow_binary_info_t bad_uuid_bin = rbin;
@@ -1249,6 +1379,8 @@ int main(int argc, char **argv) {
             free(holder); free(sb1); free(sb1_bad); free(sb2); free(sb2_bad); free(sb3);
         }
     }
+
+    if (!test_retail_slots()) fails++;
 
     /* ---- Test 5: Live Phase 1 (startup) + Phase 2 (login re-registration guard) via mach_vm_remap ---- */
     {

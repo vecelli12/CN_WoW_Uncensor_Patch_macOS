@@ -1190,15 +1190,60 @@ static void test_retail_state_machine(void) {
         assert(retail_plan_next(&p_to, 1000 + (uint64_t)RETAIL_ACTIVE_S * 1000ULL, &urgent) == RETAIL_PLAN_GIVE_UP);
 
         /* Give-up log formatting covers all 4 terminal causes cleanly */
-        char gmsg[256] = {0};
-        retail_format_give_up_log(1234, true, false, false, gmsg, sizeof(gmsg));
+        char gmsg[LOG_MESSAGE_CAP] = {0};
+        retail_format_give_up_log(1234, true, false, false, &p_to.retail_log, gmsg, sizeof(gmsg));
         assert(strstr(gmsg, "g_LocaleDB 静态锚点") != NULL);
-        retail_format_give_up_log(1234, false, true, false, gmsg, sizeof(gmsg));
+        retail_format_give_up_log(1234, false, true, false, &p_to.retail_log, gmsg, sizeof(gmsg));
         assert(strstr(gmsg, "写入失败") != NULL);
-        retail_format_give_up_log(1234, false, false, true, gmsg, sizeof(gmsg));
+        retail_format_give_up_log(1234, false, false, true, &p_to.retail_log, gmsg, sizeof(gmsg));
         assert(strstr(gmsg, "结果冲突") != NULL && strstr(gmsg, "写入失败") == NULL);
-        retail_format_give_up_log(1234, false, false, false, gmsg, sizeof(gmsg));
-        assert(strstr(gmsg, "未出现运行时解析表") != NULL);
+        retail_format_give_up_log(1234, false, false, false, &p_to.retail_log, gmsg, sizeof(gmsg));
+        assert(strstr(gmsg, "2分钟内未匹配到 g_LocaleDB 运行时解析表") != NULL);
+
+        /* Different causes at identical byte totals must remain distinguishable.
+         * A later scan overwrites last-scan fields but not per-instance totals. */
+        cnwow_retail_direct_t miss = {
+            .nodes_visited = 22, .bytes_read = 22656, .child_page_end_clamps = 1,
+            .checks = { .candidates = 1, .bad_counts = {0,1,0} }
+        };
+        assert(retail_apply_direct_result(&p_to, RETAIL_PLAN_PATCH, &miss, 2000, &bcast) == RETAIL_EVT_NONE);
+        assert(p_to.retail_log.page_clamps == 1);
+        miss.checks = (cnwow_retail_checks_t){ .candidates = 1, .bad_records = {0,1,0} };
+        miss.child_page_end_clamps = 0;
+        assert(retail_apply_direct_result(&p_to, RETAIL_PLAN_PATCH, &miss, 2300, &bcast) == RETAIL_EVT_NONE);
+        assert(p_to.retail_log.attempts == 2 && p_to.retail_log.page_clamps == 0);
+        retail_format_give_up_log(1234, false, false, false, &p_to.retail_log, gmsg, sizeof(gmsg));
+        assert(strstr(gmsg, "扫描=2次,末次节点=22,读=22656B") && strstr(gmsg, "页尾钳位=0"));
+        assert(strstr(gmsg, "累计候选=2") && strstr(gmsg, "空槽不符=0/1/0") && strstr(gmsg, "记录不符=0/1/0]"));
+        cnwow_retail_direct_t late = {
+            .truncated = true, .dependent_read_failed = true, .child_page_end_clamps = 2,
+            .checks = { .candidates = 2, .read_errors = {1,0,0}, .reserved = {0,0,1} }
+        };
+        assert(retail_apply_direct_result(&p_to, RETAIL_PLAN_PATCH, &late, 2900, &bcast) == RETAIL_EVT_NONE);
+        retail_format_give_up_log(1234, false, false, false, &p_to.retail_log, gmsg, sizeof(gmsg));
+        assert(strstr(gmsg, "末次节点=0,读=0B") && strstr(gmsg, "截断=1") && strstr(gmsg, "页尾钳位=2,桶错=1"));
+        assert(strstr(gmsg, "累计候选=4") && strstr(gmsg, "读错=1/0/0") && strstr(gmsg, "保留键=0/0/1"));
+        tracked_proc_t other = {0};
+        other.session_revoked = true;
+        assert(retail_apply_direct_result(&other, RETAIL_PLAN_PATCH, &miss, 3000, &bcast) == RETAIL_EVT_NONE);
+        assert(!other.retail_log.attempts && !other.retail_log.totals.candidates);
+        assert(p_to.retail_log.totals.candidates == 4);
+
+        /* Exercise the actual message and ring buffers, not just the formatter. */
+        cnwow_retail_direct_t wide = {
+            .nodes_visited = UINT64_MAX, .bytes_read = UINT64_MAX, .child_page_end_clamps = UINT64_MAX,
+            .child_read_failures = UINT64_MAX, .child_short_reads = UINT64_MAX
+        };
+        memset(&wide.checks, 0xff, sizeof(wide.checks));
+        p_to.retail_log.attempts = UINT32_MAX;
+        (void)retail_apply_direct_result(&p_to, RETAIL_PLAN_PATCH, &wide, 3500, &bcast);
+        assert(p_to.retail_log.attempts == UINT32_MAX && p_to.retail_log.totals.candidates == UINT32_MAX);
+        retail_format_give_up_log(INT32_MAX, false, false, false, &p_to.retail_log, gmsg, sizeof(gmsg));
+        assert(strstr(gmsg, "记录不符=4294967295/4294967295/4294967295]"));
+        emit_log("%s", gmsg);
+        int last = (g_log_ring_head + LOG_RING_CAP - 1) % LOG_RING_CAP;
+        assert(strstr(g_log_ring[last], gmsg) != NULL);
+        printf("  [OK] Retail diagnostics: distinct causes, reset, saturation, max body=%zu bytes\n", strlen(gmsg));
     }
 
     printf("  [OK] retail pure g_LocaleDB state machine (self-heal / cadence / confirm / R13 conflict / give-up)\n");
