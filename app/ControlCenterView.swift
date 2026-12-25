@@ -187,32 +187,19 @@ final class PatcherViewModel: ObservableObject {
     }
 
     private static func makeCards(from st: HelperState, forceHistorical: Bool, timeZone: TimeZone) -> [InstanceCardItem] {
-        var minuteCounts: [Int64: Int] = [:]
-        for inst in st.instances where inst.launchEpoch > 0 {
-            minuteCounts[inst.launchEpoch / 60, default: 0] += 1
+        // A stale snapshot can retain useful warnings, but no badge should imply live success.
+        func cardTone(_ tone: StatusTone) -> StatusTone {
+            st.isStateStale && tone == .green ? .gray : tone
         }
-        let showSeconds = minuteCounts.values.contains(where: { $0 >= 2 })
 
         var cards: [InstanceCardItem] = []
-        var fallbackOrd: [String: Int] = [:]
-        for inst in st.instances {
-            let ord: Int
-            if let s = st.instanceOrdinals[inst.id] {
-                ord = s
-            } else {
-                let n = (fallbackOrd[inst.flavor] ?? 0) + 1
-                fallbackOrd[inst.flavor] = n
-                ord = n
-            }
-            let flavorLabel: String
-            switch inst.flavor {
-            case "forever": flavorLabel = "无限服"
-            case "retail":  flavorLabel = "正式服"
-            default:        flavorLabel = "未知端"
-            }
+        for row in StatusFormatter.instanceRows(st) {
+            let inst = row.instance
+            let ord = row.ordinal
+            let flavorLabel = StatusFormatter.instanceLabel(inst.flavor, index: row.visibleOrdinal, unknown: "未知端")
             let launchStr = StatusFormatter.formatShortClockTime(
                 epochSeconds: inst.launchEpoch,
-                includeSeconds: showSeconds,
+                includeSeconds: row.includeSeconds,
                 timeZone: timeZone
             )
 
@@ -261,11 +248,15 @@ final class PatcherViewModel: ObservableObject {
 
             switch inst.state {
             case "active":
-                badge = "反和谐已验证"
+                badge = st.isStateStale ? "上次已验证" : "反和谐已验证"
                 tone = .green
                 if inst.flavor == "retail", let rp = inst.retailPatch {
                     let rd = StatusFormatter.retailPatchDetailV2(rp, coverage: inst.retailCoverage, stability: inst.retailStability)
                     extraBadge = rd.label
+                    // With multiple windows the headline is a summary, so scope this note to its row.
+                    if rp == 2 && st.instances.count > 1 && !st.isStateStale {
+                        detailParts.append(StatusFormatter.retailMissNote)
+                    }
                     if rd.isProblem || rd.isUnknown {
                         extraTone = (rp == 3) ? .red : .orange
                     } else if rd.isFinalConfirmed {
@@ -274,9 +265,9 @@ final class PatcherViewModel: ObservableObject {
                         extraTone = .gray // blue progress badge rendered specially
                     }
                 }
-                if let tsText = StatusFormatter.formatInstanceTimestamp(inst, historical: false, compactCard: true, timeZone: timeZone) {
+                if let tsText = StatusFormatter.formatInstanceTimestamp(inst, historical: st.isStateStale, compactCard: true, timeZone: timeZone) {
                     detailParts.append(tsText)
-                } else {
+                } else if !st.isStateStale {
                     detailParts.append("overrideArchive = 0")
                 }
             case "locked":
@@ -290,7 +281,7 @@ final class PatcherViewModel: ObservableObject {
                         extraTone = (rp == 3) ? .red : .orange
                     } else if rd.isFinalConfirmed {
                         extraTone = .green
-                        if let tsText = StatusFormatter.formatInstanceTimestamp(inst, historical: false, compactCard: true, timeZone: timeZone) {
+                        if let tsText = StatusFormatter.formatInstanceTimestamp(inst, historical: st.isStateStale, compactCard: true, timeZone: timeZone) {
                             detailParts.append(tsText)
                         }
                     } else {
@@ -350,9 +341,9 @@ final class PatcherViewModel: ObservableObject {
                 flavorLabel: flavorLabel,
                 launchTime: launchStr,
                 stateBadge: badge,
-                stateTone: tone,
+                stateTone: cardTone(tone),
                 extraBadge: extraBadge,
-                extraTone: extraTone,
+                extraTone: cardTone(extraTone),
                 detail: detailParts.joined(separator: " · "),
                 isStale: st.isStateStale
             ))
@@ -941,7 +932,7 @@ struct ControlCenterView: View {
                         .background(Color.cOrange.opacity(0.16))
                         .cornerRadius(4)
                 }
-                Text("\(card.flavorLabel) #\(card.ordinal)")
+                Text(card.flavorLabel)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(flavorFg)
                     .padding(.horizontal, 6)
@@ -955,7 +946,7 @@ struct ControlCenterView: View {
                 pillBadge(card.stateBadge, color: .tone(card.stateTone))
             }
             if let extra = card.extraBadge {
-                let eColor: Color = (card.extraTone == .gray) ? .cBlue : .tone(card.extraTone)
+                let eColor: Color = (card.extraTone == .gray && !card.isStale) ? .cBlue : .tone(card.extraTone)
                 HStack(alignment: .center, spacing: 6) {
                     pillBadge(extra, color: eColor)
                     if !card.detail.isEmpty {

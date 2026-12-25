@@ -1,9 +1,9 @@
 import Foundation
 
 // MARK: - Shared App & Helper Constants
-let kAppVersion           = "v3.0.2"
-let kExpectedHelperVer    = "3.0.2"
-let kExpectedHelperBuild  = 3103
+let kAppVersion           = "v3.0.3"
+let kExpectedHelperVer    = "3.0.3"
+let kExpectedHelperBuild  = 3104
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -497,23 +497,69 @@ enum StatusFormatter {
         }
     }
 
+    /// Number only siblings in this snapshot. Never renumber the helper's surviving windows.
+    struct InstanceRow {
+        let instance: HelperInstanceState
+        let ordinal: Int
+        let showOrdinal: Bool
+        let includeSeconds: Bool
+
+        var visibleOrdinal: Int? { showOrdinal ? ordinal : nil }
+    }
+
+    static func instanceRows(_ st: HelperState) -> [InstanceRow] {
+        var counts: [String: Int] = [:]
+        var minutes: Set<Int64> = []
+        var includeSeconds = false
+        var reserved: [String: Set<Int>] = [:]
+        for inst in st.instances {
+            counts[inst.flavor, default: 0] += 1
+            if inst.launchEpoch > 0 && !minutes.insert(inst.launchEpoch / 60).inserted {
+                includeSeconds = true
+            }
+            if let n = st.instanceOrdinals[inst.id] {
+                reserved[inst.flavor, default: []].insert(n)
+            }
+        }
+        return st.instances.map { inst in
+            let ordinal: Int
+            if let stable = st.instanceOrdinals[inst.id] {
+                ordinal = stable
+            } else {
+                // A partial mapping must not give a fallback row another window's number.
+                var next = 1
+                while reserved[inst.flavor, default: []].contains(next) { next += 1 }
+                reserved[inst.flavor, default: []].insert(next)
+                ordinal = next
+            }
+            return InstanceRow(instance: inst, ordinal: ordinal,
+                               showOrdinal: counts[inst.flavor, default: 0] > 1,
+                               includeSeconds: includeSeconds)
+        }
+    }
+
+    static func instanceLabel(_ flavor: String, index: Int?, unknown: String = "未知客户端") -> String {
+        let name: String
+        switch flavor {
+        case "forever": name = "无限服"
+        case "retail":  name = "正式服"
+        default:        name = unknown
+        }
+        return index.map { "\(name) #\($0)" } ?? name
+    }
+
     /// Anonymous per-instance line for status bar menu / detail list (R10/R11/R21/§2.2).
     static func formatInstanceLine(
         _ inst: HelperInstanceState,
-        index: Int,
+        index: Int?,
         includeSeconds: Bool = false,
         isStale: Bool = false,
         timeZone: TimeZone = .current
     ) -> String {
-        let flavorLabel: String
-        switch inst.flavor {
-        case "forever": flavorLabel = "无限服"
-        case "retail":  flavorLabel = "正式服"
-        default:        flavorLabel = "未知客户端"
-        }
+        let flavorLabel = instanceLabel(inst.flavor, index: index)
         let launchStr = formatShortClockTime(epochSeconds: inst.launchEpoch, includeSeconds: includeSeconds, timeZone: timeZone)
         let staleTag = isStale ? "[上次状态] " : ""
-        let prefix = "\(staleTag)\(flavorLabel) #\(index) (\(launchStr))"
+        let prefix = "\(staleTag)\(flavorLabel) (\(launchStr))"
 
         let stateText: String
         if !knownStates.contains(inst.state) {
@@ -563,35 +609,15 @@ enum StatusFormatter {
         return "\(prefix) · \(stateText)"
     }
 
-    static func formatInstanceLines(_ st: HelperState, timeZone: TimeZone = .current) -> [String] {
+    static func formatInstanceLines(
+        _ st: HelperState, timeZone: TimeZone = .current, includeTruncationWarning: Bool = true
+    ) -> [String] {
         guard st.phase == .ready && st.hasInstanceSnapshots && st.negotiationState != .negotiatingV2 else { return [] }
-        // R21: if two or more instances launched in the exact same minute, display HH:MM:SS
-        var minuteCounts: [Int64: Int] = [:]
-        for inst in st.instances where inst.launchEpoch > 0 {
-            minuteCounts[inst.launchEpoch / 60, default: 0] += 1
+        var lines = instanceRows(st).map { row in
+            formatInstanceLine(row.instance, index: row.visibleOrdinal, includeSeconds: row.includeSeconds,
+                               isStale: st.isStateStale, timeZone: timeZone)
         }
-        let showSeconds = minuteCounts.values.contains(where: { $0 >= 2 })
-
-        var lines: [String] = []
-        var flavorFallbackCounters: [String: Int] = [:]
-        for inst in st.instances {
-            let ord: Int
-            if let stableOrd = st.instanceOrdinals[inst.id] {
-                ord = stableOrd
-            } else {
-                let nextIdx = (flavorFallbackCounters[inst.flavor] ?? 0) + 1
-                flavorFallbackCounters[inst.flavor] = nextIdx
-                ord = nextIdx
-            }
-            lines.append(formatInstanceLine(
-                inst,
-                index: ord,
-                includeSeconds: showSeconds,
-                isStale: st.isStateStale,
-                timeZone: timeZone
-            ))
-        }
-        if st.capTruncated {
+        if includeTruncationWarning && st.capTruncated {
             lines.append("注意：已达追踪上限，部分运行窗口可能未完整列出")
         }
         return lines
@@ -625,6 +651,8 @@ enum StatusFormatter {
         default:               return ("状态未知", false, false, false)
         }
     }
+
+    static let retailMissNote = "不影响角色模型反和谐"
 
     private static func formatV2Instances(_ st: HelperState) -> DisplayStatus {
         let truncSuffix = st.capTruncated ? "（已达追踪上限）" : ""
@@ -671,7 +699,7 @@ enum StatusFormatter {
                     text = "已生效 · 正式服反和谐 + 载入界面写入失败\(truncSuffix)"
                     tone = .orange; tray = .ready
                 } else if only.retailPatch == 2 {
-                    text = "已生效 · 正式服反和谐 + 载入界面未匹配\(truncSuffix)"
+                    text = "12.0 载入界面未匹配，\(retailMissNote)\(truncSuffix)"
                     tone = .orange; tray = .ready
                 } else if only.retailPatch == 4 {
                     text = "已生效 · 正式服反和谐 + 部分载入界面生效\(truncSuffix)"
@@ -1137,20 +1165,32 @@ enum StatusFormatter {
                 tone: .orange
             )
         }
-        if st.hasInstanceSnapshots && st.instances.contains(where: { row in
-            guard row.flavor == "retail", row.state == "active", let code = row.retailPatch else { return false }
-            return retailPatchDetailV2(code, coverage: row.retailCoverage, stability: row.retailStability).isProblem
-        }) {
-            return BottomHint(
-                text: "正式服载入界面尚未确认，请查看对应窗口的状态与日志",
-                tone: .orange
-            )
-        }
-        if st.hasInstanceSnapshots && st.instances.contains(where: { $0.state == "need_restart" }) {
-            return BottomHint(
-                text: "请完全退出标记为「需重启」的游戏窗口，再从战网打开",
-                tone: .orange
-            )
+        if st.hasInstanceSnapshots {
+            var hasRetailMiss = false
+            for row in st.instances where row.flavor == "retail" && row.state == "active" {
+                guard let code = row.retailPatch else { continue }
+                if code == 2 {
+                    hasRetailMiss = true
+                } else if retailPatchDetailV2(code, coverage: row.retailCoverage, stability: row.retailStability).isProblem {
+                    return BottomHint(
+                        text: "正式服载入界面尚未确认，请查看对应窗口的状态与日志",
+                        tone: .orange
+                    )
+                }
+            }
+            // A restart in another window takes priority over optional feedback.
+            if st.instances.contains(where: { $0.state == "need_restart" }) {
+                return BottomHint(
+                    text: "请完全退出标记为「需重启」的游戏窗口，再从战网打开",
+                    tone: .orange
+                )
+            }
+            if hasRetailMiss {
+                return BottomHint(
+                    text: "若载入界面持续未匹配，请点击「日志」→「复制脱敏诊断」后反馈",
+                    tone: .orange
+                )
+            }
         }
         if st.bnetRunning {
             return BottomHint(

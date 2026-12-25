@@ -12,6 +12,12 @@ func check(_ cond: @autoclosure () -> Bool, _ msg: String, file: String = #file,
     }
 }
 
+// A future helper must remain newer when the app moves to the next release.
+private let futureHelperVersion: String = {
+    guard let current = SemVer.parse(kExpectedHelperVer) else { fatalError("Invalid helper version") }
+    return "\(current.major).\(current.minor + 1).0"
+}()
+
 func testReadyAndUpgradeDetection() {
     var st = HelperState()
     // 1. Current READY parses cleanly (with build identity & Protocol v2 advertisement)
@@ -3970,6 +3976,9 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
         let staleLines = StatusFormatter.formatInstanceLines(sC03.state, timeZone: utc)
         check(staleLines.count == 1 && staleLines[0].hasPrefix("[上次状态] "),
               "R21 stale detail line prefixed with [上次状态]: \(staleLines)")
+        let timedOut = PatcherViewModel.buildInstanceCards(from: sC03.state, timeZone: utc)
+        check(timedOut.count == 1 && timedOut[0].stateTone == .gray && timedOut[0].stateBadge == "上次已验证" &&
+              timedOut[0].detail == "上次确认于 22:15:02", "Timeout must preserve the previous confirmation without a live green badge")
 
         // R18 C04/C20: 80 rapid broadcasts with same wseq over 4s MUST NOT false-alarm; real wseq advance at 5s renews
         var sC04 = HelperProtocolSession()
@@ -4050,8 +4059,17 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
         _ = sR21.ingestLine("INST\tepoch=6021\tseq=2\tid=2\tflavor=forever\tstate=need_restart\trestart=1\treason=already_running\tpersisted=0\tfirst=unknown\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000025\tconfirm_ts=0", now: t0.addingTimeInterval(2))
         _ = sR21.ingestLine("SNAP_END\tepoch=6021\tseq=2\tcount=1", now: t0.addingTimeInterval(2))
         let linesAfter = StatusFormatter.formatInstanceLines(sR21.state, timeZone: utc)
-        check(linesAfter.count == 1 && linesAfter[0].contains("无限服 #2"),
-              "R21 survivor window MUST retain stable #2 ordinal: \(linesAfter)")
+        check(sR21.state.instanceOrdinals[2] == 2 && linesAfter.count == 1 &&
+              linesAfter[0].hasPrefix("无限服 (") && !linesAfter[0].contains("#"),
+              "R21 survivor keeps #2 internally and hides it while alone: \(linesAfter)")
+        _ = sR21.ingestLine("SNAP_BEGIN\tepoch=6021\tseq=3\tcount=2\tcap_trunc=0\twseq=3\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=2\tuncensor=need_restart\tfstate=need_restart\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(3))
+        for id in [3, 2] {
+            _ = sR21.ingestLine("INST\tepoch=6021\tseq=3\tid=\(id)\tflavor=forever\tstate=need_restart\trestart=1\treason=already_running\tpersisted=0\tfirst=unknown\trpatch=na\trcov=na\trstab=na\tlaunch_ts=\(id == 2 ? 1700000025 : 1700000035)\tconfirm_ts=0", now: t0.addingTimeInterval(3))
+        }
+        _ = sR21.ingestLine("SNAP_END\tepoch=6021\tseq=3\tcount=2", now: t0.addingTimeInterval(3))
+        let returned = StatusFormatter.formatInstanceLines(sR21.state, timeZone: utc)
+        check(returned.count == 2 && returned[0].hasPrefix("无限服 #3 (") && returned[1].hasPrefix("无限服 #2 ("),
+              "R21 reordered windows must restore #2 alongside #3: \(returned)")
 
         // §4 (C30): Unparseable unknown daemon version enters strict read-only protection (no update, no uninstall, no toggle)!
         var stUnkVer = HelperState()
@@ -4270,6 +4288,8 @@ func testDiagnosticsReleaseLinksAndExternalDrivePrecheck() {
     let detected = ExternalDrivePrecheck.detectExternalWoWVolumes(volumesRoot: fakeVols)
     check(detected == ["GameSSD"], "external WoW volume detection: got \(detected)")
     try? fm.removeItem(atPath: fakeVols)
+    check(ExternalDrivePrecheck.detectExternalWoWVolumes(volumesRoot: fakeVols).isEmpty,
+          "Unmounted volume must not remain in the external drive hint")
 
     // 4. SIPGuide commands & steps
     check(SIPGuide.enableDebugCommand == "csrutil enable --without debug" &&
@@ -4277,6 +4297,102 @@ func testDiagnosticsReleaseLinksAndExternalDrivePrecheck() {
           SIPGuide.appleSiliconSteps.count == 4, "SIPGuide data verified")
 
     print("  [OK] R28 (C31/C35/C44) Diagnostics sanitization, static ReleaseLinks, ExternalDrivePrecheck & SIPGuide passed")
+}
+
+func testWindowLabelsAndRetailMiss() {
+    let tz = TimeZone(secondsFromGMT: 0)!
+    func window(_ id: UInt64, _ flavor: String, _ patch: Int? = nil, state: String = "active") -> HelperInstanceState {
+        HelperInstanceState(id: id, flavor: flavor, state: state, needRestart: state == "need_restart",
+                            restartReason: state == "need_restart" ? "already_running" : "none",
+                            persisted: true, firstEffect: state == "active" ? "verified" : "unknown",
+                            retailPatch: patch, retailCoverage: patch == 1 ? "complete" : "na",
+                            retailStability: patch == 1 ? "confirmed" : "na",
+                            launchEpoch: 1700000000 + Int64(id), confirmEpoch: 1700000025)
+    }
+    let f = window(1, "forever"), f2 = window(2, "forever")
+    let r = window(3, "retail", 2), r2 = window(4, "retail", 1)
+    var st = HelperState()
+    st.phase = .ready; st.daemonMode = true; st.helperVersion = kExpectedHelperVer; st.helperBuild = kExpectedHelperBuild
+    st.sipOK = true; st.gameRunning = true; st.negotiationState = .v2Ready; st.hasInstanceSnapshots = true
+    st.instanceOrdinals = [1: 6, 2: 7, 3: 4, 4: 8]
+
+    func assertLabels(_ windows: [HelperInstanceState], _ labels: [String]) {
+        st.instances = windows
+        st.procCount = windows.count
+        st.hasRetail = windows.contains { $0.flavor == "retail" }
+        st.hasForever = windows.contains { $0.flavor == "forever" }
+        let cards = PatcherViewModel.buildInstanceCards(from: st, timeZone: tz)
+        let history = PatcherViewModel.buildHistoricalCards(from: st, timeZone: tz)
+        let menu = StatusFormatter.formatInstanceLines(st, timeZone: tz)
+        let report = DiagnosticsBuilder.buildReport(state: st, cachedLocalSIP: nil, daemonInstalled: true,
+            macOSVersion: "test", externalWoWDetected: false, recentLogs: [], timeZone: tz)
+        check(cards.map(\.flavorLabel) == labels && history.map(\.flavorLabel) == labels,
+              "B3 card labels: \(cards.map(\.flavorLabel)), history: \(history.map(\.flavorLabel))")
+        check(menu.count == windows.count + (st.capTruncated ? 1 : 0), "B3 menu row count")
+        for i in labels.indices {
+            let prefix = (st.isStateStale ? "[上次状态] " : "") + labels[i] + " (" + cards[i].launchTime + ")"
+            check(menu[i].hasPrefix(prefix) && report.contains("  - \(menu[i])\n"),
+                  "B3 menu/report must match card: \(prefix), got \(menu[i])")
+        }
+        check(report.contains("Instances Truncated:") == st.capTruncated && !report.contains("注意：已达追踪上限"),
+              "B3 diagnostics must keep the report's own truncation warning only")
+    }
+
+    assertLabels([f], ["无限服"])
+    assertLabels([f, r2], ["无限服", "正式服"])
+    assertLabels([f, r, f2], ["无限服 #6", "正式服", "无限服 #7"])
+    assertLabels([r, r2], ["正式服 #4", "正式服 #8"])
+    let before = PatcherViewModel.buildInstanceCards(from: st, timeZone: tz)
+    let note = "不影响角色模型反和谐"
+    check(before[0].detail.contains(note) && !before[1].detail.contains(note), "B3 scope warning to affected window")
+    assertLabels([r2], ["正式服"])
+    let survivor = PatcherViewModel.buildInstanceCards(from: st, timeZone: tz)[0]
+    check(survivor.ordinal == 8 && survivor.id == before[1].id && survivor.stateBadge == "反和谐已验证" &&
+          survivor.extraBadge == "12.0 已确认" && survivor.detail == before[1].detail,
+          "B3 hiding the ordinal must preserve verification and time")
+    assertLabels([r], ["正式服"])
+    let status = StatusFormatter.format(st)
+    let hint = StatusFormatter.bottomHint(st)
+    check(status.text == "12.0 载入界面未匹配，\(note)" && status.tone == .orange && status.trayMode == .ready &&
+          hint.text.contains("「日志」→「复制脱敏诊断」"), "B3 verified models with unmatched loading screen")
+    assertLabels([f, r2], ["无限服", "正式服"])
+    let live = PatcherViewModel.buildInstanceCards(from: st, timeZone: tz)
+    var session = HelperProtocolSession()
+    session.state = st
+    _ = session.markWakeFromSleep()
+    let stale = PatcherViewModel.buildInstanceCards(from: session.state, timeZone: tz)
+    check(stale.count == 2 && stale.allSatisfy { $0.isStale && $0.stateBadge == "上次已验证" &&
+          $0.stateTone == .gray && $0.detail == "上次确认于 22:13:45" },
+          "Wake must label both windows as historical and retain confirmation times")
+    check(stale[1].extraBadge == "12.0 已确认" && stale[1].extraTone == .gray &&
+          live[1].extraTone == .green && live.allSatisfy { $0.stateTone == .green && !$0.isStale },
+          "Only fresh cards may show green model and loading badges")
+    st.isStateStale = true
+    assertLabels([r, f], ["正式服", "无限服"])
+    check(!PatcherViewModel.buildInstanceCards(from: st)[0].detail.contains(note), "B3 stale cards cannot reassure")
+    assertLabels([r], ["正式服"])
+    check(!StatusFormatter.format(st).text.contains(note) && !StatusFormatter.bottomHint(st).text.contains("复制脱敏诊断"),
+          "B3 stale status overrides last result")
+    st.isStateStale = false
+    for other in [window(3, "retail", 2, state: "locked"), window(3, "retail", 3), window(3, "retail", 7)] {
+        st.instances = [other]
+        check(!StatusFormatter.format(st).text.contains(note) && !StatusFormatter.bottomHint(st).text.contains("复制脱敏诊断"),
+              "B3 no false model confirmation or generic failure override")
+    }
+    assertLabels([r, window(1, "forever", state: "need_restart")], ["正式服", "无限服"])
+    check(StatusFormatter.bottomHint(st).text.contains("「需重启」"), "B3 other window must still receive restart guidance")
+    st.instances = [r, window(1, "forever", state: "perm_denied")]
+    check(st.hasPermDenied && StatusFormatter.bottomHint(st).text.contains("外置盘"), "B3 real permission failure wins")
+    st.instances = [window(1, "forever", state: "region_unknown")]
+    check(!st.hasPermDenied && !StatusFormatter.bottomHint(st).text.contains("放行外置盘"),
+          "B3 missing region data must not imply a permission failure")
+    st.instances = [r, window(4, "retail", 7)]
+    check(StatusFormatter.bottomHint(st).text.contains("对应窗口"), "B3 a second, different loading error stays visible")
+    st.capTruncated = true
+    st.instanceOrdinals = [2: 1]
+    assertLabels([f, f2, r], ["无限服 #2", "无限服 #1", "正式服"])
+    check(st.instanceOrdinals == [2: 1], "B3 fallback numbering is display-only")
+    print("  [OK] B3 per-flavor labels, stable identity, menu/report/history, stale and partial states")
 }
 
 func testControlCenterViewModel() {
@@ -4546,7 +4662,8 @@ func testR25R26R27LifecycleAndBuildIdentity() {
             check(dOld.controlsState(installed: true).primaryAction == .update, "R27 old \(oldPreVer) offers .update")
         }
 
-        for (version, build) in [("3.0.0", 3100), ("3.0.1-rc.1", 3101), ("3.0.1", 3102)] {
+        let releasedHelpers = [("3.0.0", 3100), ("3.0.1-rc.1", 3101), ("3.0.1", 3102), ("3.0.2", 3103)]
+        for (version, build) in releasedHelpers where version != kExpectedHelperVer || build != kExpectedHelperBuild {
             var prior = HelperState()
             _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(version)\tbuild=\(build)\tenabled=1\tproto=2\tepoch=50\tcaps=inst_v1", into: &prior)
             var session = DaemonLifecycleSession()
@@ -4672,7 +4789,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
 
         // R31 version protection: newer or unknown daemon stalling in negotiatingV2 MUST stay strictly read-only (.newerDaemon) even after sync_timeout!
-        for protVer in ["3.1.0", "weird-ver"] {
+        for protVer in [futureHelperVersion, "weird-ver"] {
             var pProt = HelperProtocolSession()
             var dProt = DaemonLifecycleSession()
             pProt.resetForHandshake()
@@ -4972,7 +5089,7 @@ func testR32ToR36AndDesignHardenings() {
               "R32 half-frame + wake still unlocks recovery at 8s")
 
         // 4. Newer/unknown daemon + wake + timeout -> stays protected .newerDaemon!
-        for protV in ["3.1.0", "weird-ver"] {
+        for protV in [futureHelperVersion, "weird-ver"] {
             var pp = HelperProtocolSession(); var dp = DaemonLifecycleSession()
             pp.resetForHandshake()
             if case .state(let stR) = pp.ingestLine("READY\tpid=4\tsip=1\tdaemon=1\tver=\(protV)\tenabled=1\tproto=2\tepoch=323\tcaps=inst_v1", now: t0, monoNow: 400.0).event {
@@ -5078,18 +5195,18 @@ func testR32ToR36AndDesignHardenings() {
     do {
         var daemon = DaemonLifecycleSession()
         var stNew = HelperState()
-        stNew.phase = .ready; stNew.daemonMode = true; stNew.helperVersion = "3.1.0"; stNew.sipOK = true
+        stNew.phase = .ready; stNew.daemonMode = true; stNew.helperVersion = futureHelperVersion; stNew.sipOK = true
         stNew.bnetRunning = true; stNew.enabled = true; stNew.workerTickSeq = 7; stNew.isStateStale = false
         stNew.lastValidSnapshotAt = t0
         _ = daemon.applyReadyState(stNew)
 
         // Defense in depth: beginInstall MUST reject while connected to newer daemon (covers mid-modal arrival!)
-        check(!daemon.beginInstall(openBattleNetOnReady: true), "beginInstall MUST reject while connected to newer daemon 3.1.0")
+        check(!daemon.beginInstall(openBattleNetOnReady: true), "beginInstall MUST reject while connected to newer daemon \(futureHelperVersion)")
 
         // Disconnect -> lastSeen preserved in indicators & diagnostics, stale helper bnet/enabled/stale=no NEVER reported as live!
         daemon.handleDisconnect()
         let ind = daemon.disconnectedIndicatorsState(cachedLocalSIP: .allowed, installed: true)
-        check(ind.statusText.contains("上次识别为较新版 3.1.0") && daemon.controlsState(installed: true).primaryAction == .reinstall,
+        check(ind.statusText.contains("上次识别为较新版 \(futureHelperVersion)") && daemon.controlsState(installed: true).primaryAction == .reinstall,
               "Question #1 disconnected indicator names lastSeen newer version while allowing deliberate recovery: \(ind.statusText)")
         let diag = DiagnosticsBuilder.buildReport(
             state: daemon.latestState,
@@ -5104,7 +5221,7 @@ func testR32ToR36AndDesignHardenings() {
             now: t0.addingTimeInterval(30),
             timeZone: utc
         )
-        check(diag.contains("Helper Version: none (disconnected) | last_seen=3.1.0 (newer)") &&
+        check(diag.contains("Helper Version: none (disconnected) | last_seen=\(futureHelperVersion) (newer)") &&
               diag.contains("Enabled: unknown (disconnected)") &&
               diag.contains("Battle.net (local): stopped") &&
               !diag.contains("Battle.net: running") &&
@@ -5258,7 +5375,7 @@ func testR38ToR40AndR33R36Polish() {
 
         // Prior timeout + newer/unknown/same-SemVer-newer-build connects & disconnects BEFORE first snapshot -> version notice MUST take priority!
         let cases: [(ver: String, buildArg: String, expectedSub: String)] = [
-            ("3.1.0", "", "上次识别为较新版 3.1.0"),
+            (futureHelperVersion, "", "上次识别为较新版 \(futureHelperVersion)"),
             (kExpectedHelperVer, "\tbuild=\(kExpectedHelperBuild + 1)", "上次识别为较新版 \(kExpectedHelperVer) (build \(kExpectedHelperBuild + 1))"),
             ("weird-ver", "", "上次识别为未知版本 weird-ver"),
             (kExpectedHelperVer, "\tbuild=bad", "上次识别为未知版本 \(kExpectedHelperVer) (build 非法)")
@@ -5346,7 +5463,7 @@ func testR38ToR40AndR33R36Polish() {
     // R33-P3: Protected newer/unknown versions during wseq=0 initial-scan-pending MUST NOT suggest "/卸载"!
     do {
         let protVersions: [(ver: String, buildArg: String)] = [
-            ("3.1.0", ""),
+            (futureHelperVersion, ""),
             (kExpectedHelperVer, "\tbuild=\(kExpectedHelperBuild + 1)"),
             ("weird-ver", ""),
             (kExpectedHelperVer, "\tbuild=abc")
@@ -5588,7 +5705,7 @@ func testR38V2R41R42AndUnifiedGates() {
         // Compatible newer build / SemVer & unknown -> beginUninstall() ALSO rejected directly on state machine!
         for (ver, barg, ep, expectToggle) in [
             (kExpectedHelperVer, "\tbuild=\(kExpectedHelperBuild + 1)", UInt64(608), true),
-            ("3.1.0", "", UInt64(609), true),
+            (futureHelperVersion, "", UInt64(609), true),
             ("weird-ver", "", UInt64(610), false),
             (kExpectedHelperVer, "\tbuild=abc", UInt64(611), false)
         ] {
@@ -5760,10 +5877,10 @@ func testR38V2R41R42AndUnifiedGates() {
                   "R43 unknown/malformed paused (\(ver)\(barg)) never recommends disabled switch: \(h.text)")
         }
 
-        // Control: Compatible newer daemon (3.1.0) post-first-scan paused -> controls enabled, toggle hint allowed
+        // Control: Compatible newer daemon post-first-scan paused -> controls enabled, toggle hint allowed
         var psNew = HelperProtocolSession()
         psNew.resetForHandshake()
-        _ = psNew.ingestLine("READY\tpid=72\tsip=1\tdaemon=1\tver=3.1.0\tenabled=0\tproto=2\tepoch=720\tcaps=inst_v1", now: t0, monoNow: 520.0)
+        _ = psNew.ingestLine("READY\tpid=72\tsip=1\tdaemon=1\tver=\(futureHelperVersion)\tenabled=0\tproto=2\tepoch=720\tcaps=inst_v1", now: t0, monoNow: 520.0)
         _ = psNew.ingestLine("HELLO_OK\tproto=2\tepoch=720\tcaps=inst_v1", now: t0, monoNow: 520.1)
         _ = psNew.ingestLine("SNAP_BEGIN\tepoch=720\tseq=1\tcount=0\tcap_trunc=0\twseq=1\twage_ms=2\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=paused\tfstate=idle\trstate=idle\tenabled=0\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 520.2)
         _ = psNew.ingestLine("SNAP_END\tepoch=720\tseq=1\tcount=0", now: t0, monoNow: 520.2)
@@ -7331,6 +7448,7 @@ struct SwiftTestRunner {
         testProtocolV2SnapshotsFreshnessAndR10R11R16()
         testDiagnosticsReleaseLinksAndExternalDrivePrecheck()
         testControlCenterViewModel()
+        testWindowLabelsAndRetailMiss()
         testR25R26R27LifecycleAndBuildIdentity()
         testR18R19R21HardeningC22ToC36()
         testR32ToR36AndDesignHardenings()

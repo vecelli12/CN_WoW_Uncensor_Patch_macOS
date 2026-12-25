@@ -262,31 +262,10 @@ enum DiagnosticsBuilder {
 
         // R28 C35: Report exact state.instances.count separately from capTruncated (never inflate count to 17)
         if state.phase == .ready && state.hasInstanceSnapshots && state.negotiationState != .negotiatingV2 && !state.instances.isEmpty {
-            var minuteCounts: [Int64: Int] = [:]
-            for inst in state.instances where inst.launchEpoch > 0 {
-                minuteCounts[inst.launchEpoch / 60, default: 0] += 1
-            }
-            let showSeconds = minuteCounts.values.contains(where: { $0 >= 2 })
             let truncTag = state.capTruncated ? ", truncated" : ""
             lines.append("Instances (\(state.instances.count)\(truncTag)):")
-            var fallbackOrd: [String: Int] = [:]
-            for inst in state.instances {
-                let ord: Int
-                if let stable = state.instanceOrdinals[inst.id] {
-                    ord = stable
-                } else {
-                    let n = (fallbackOrd[inst.flavor] ?? 0) + 1
-                    fallbackOrd[inst.flavor] = n
-                    ord = n
-                }
-                let formatted = StatusFormatter.formatInstanceLine(
-                    inst,
-                    index: ord,
-                    includeSeconds: showSeconds,
-                    isStale: state.isStateStale,
-                    timeZone: timeZone
-                )
-                lines.append("  - \(sanitizeLogLine(formatted))")
+            for line in StatusFormatter.formatInstanceLines(state, timeZone: timeZone, includeTruncationWarning: false) {
+                lines.append("  - \(sanitizeLogLine(line))")
             }
             if state.capTruncated {
                 lines.append("Instances Truncated: yes (tracking cap reached; additional windows may exist)")
