@@ -360,6 +360,7 @@ func testStatusFormatterMatrix() {
 
     // Top-right daemon lifecycle label & bottom hint consistency (Finding 05 full truth table)
     var stLbl = HelperState()
+    stLbl.sipStatus = .allowed
     stLbl.phase = .ready; stLbl.daemonMode = true; stLbl.helperVersion = kExpectedHelperVer; stLbl.helperBuild = kExpectedHelperBuild; stLbl.enabled = true
     check(StatusFormatter.daemonLabel(stLbl) == "后台常驻 · 省电", "idle daemon label")
     let hIdle = StatusFormatter.bottomHint(stLbl)
@@ -3130,7 +3131,7 @@ func testHelperClientSecurityAndEofFraming() {
 
         let ctlAfter = session.controlsState(installed: true)
         check(ctlAfter.primaryAction == .reinstall, "Case 6 primary action MUST be .reinstall, NEVER .uninstall (got \(ctlAfter.primaryAction))")
-        check(ctlAfter.buttonTitle == "重装后台服务" && ctlAfter.menuDaemonTitle == "重装后台服务 (\(kAppVersion))" && !ctlAfter.menuUninstallHidden,
+        check(ctlAfter.buttonTitle == "重装后台服务" && ctlAfter.menuDaemonTitle == "重装后台服务 (v\(kExpectedHelperVer))" && !ctlAfter.menuUninstallHidden,
               "Case 6 main button & menu synced to reinstall + separate menu uninstall")
 
         // Verify synchronous caller sync (pollTimer failure path) ALSO flips controls immediately before RunLoop drains
@@ -3323,7 +3324,7 @@ func testHelperClientSecurityAndEofFraming() {
                   hostA.menuInfoItem.title == "CN-WoW Patcher · 未连接",
                   "Case 7p-closed status clearly shows daemon not ready (got status=\(hostA.lblStatus.stringValue), helper=\(hostA.lblHelper.stringValue))")
             check(hostA.btnDaemon.isEnabled && hostA.btnDaemon.title == "重装后台服务" &&
-                  hostA.menuDaemonItem.isEnabled && hostA.menuDaemonItem.title == "重装后台服务 (\(kAppVersion))" &&
+                  hostA.menuDaemonItem.isEnabled && hostA.menuDaemonItem.title == "重装后台服务 (v\(kExpectedHelperVer))" &&
                   !hostA.menuUninstallItem.isHidden && hostA.menuUninstallItem.isEnabled,
                   "Case 7p-closed maintenance buttons & menu items enabled for immediate retry")
             check(hostA.daemonSession.beginInstall(openBattleNetOnReady: false),
@@ -3365,7 +3366,7 @@ func testHelperClientSecurityAndEofFraming() {
             check(hostB.disconnectedRenders == rendersBeforeB,
                   "Case 7p-open disconnected indicators skipped while 2nd socket is open")
             check(hostB.btnDaemon.isEnabled && hostB.btnDaemon.title == "重装后台服务" &&
-                  hostB.menuDaemonItem.isEnabled && hostB.menuDaemonItem.title == "重装后台服务 (\(kAppVersion))" &&
+                  hostB.menuDaemonItem.isEnabled && hostB.menuDaemonItem.title == "重装后台服务 (v\(kExpectedHelperVer))" &&
                   !hostB.menuUninstallItem.isHidden && hostB.menuUninstallItem.isEnabled,
                   "Case 7p-open main button & menu items immediately enabled while 2nd socket is open")
 
@@ -3591,7 +3592,7 @@ func testHelperClientSecurityAndEofFraming() {
                   !hostMenu.menuEnableItem.isEnabled &&
                   hostMenu.menuDaemonItem.isEnabled == hostMenu.btnDaemon.isEnabled &&
                   hostMenu.menuDaemonItem.isEnabled &&
-                  hostMenu.menuDaemonItem.title == "重装后台服务 (\(kAppVersion))" &&
+                  hostMenu.menuDaemonItem.title == "重装后台服务 (v\(kExpectedHelperVer))" &&
                   !hostMenu.menuUninstallItem.isHidden && hostMenu.menuUninstallItem.isEnabled &&
                   hostMenu.menuQuitItem.isEnabled,
                   "R6 #9 disconnected(installed=true) after trayMenu.update()")
@@ -3633,7 +3634,7 @@ func testHelperClientSecurityAndEofFraming() {
             hostMenu.trayMenu.update()
             check(hostMenu.btnDaemon.isEnabled &&
                   hostMenu.menuDaemonItem.isEnabled &&
-                  hostMenu.menuDaemonItem.title == "重装后台服务 (\(kAppVersion))" &&
+                  hostMenu.menuDaemonItem.title == "重装后台服务 (v\(kExpectedHelperVer))" &&
                   !hostMenu.menuUninstallItem.isHidden && hostMenu.menuUninstallItem.isEnabled &&
                   !hostMenu.menuEnableItem.isEnabled,
                   "R6 #9 recovered after timeout: trayMenu.update() enables reinstall + uninstall while enable toggle stays disabled")
@@ -3655,7 +3656,7 @@ func testHelperClientSecurityAndEofFraming() {
             hostMenu.applyDaemonControls(hostMenu.daemonSession.controlsState(installed: true))
             hostMenu.trayMenu.update()
             check(hostMenu.menuEnableItem.isEnabled &&
-                  hostMenu.menuDaemonItem.isEnabled && hostMenu.menuDaemonItem.title == "更新后台服务到 \(kAppVersion)" &&
+                  hostMenu.menuDaemonItem.isEnabled && hostMenu.menuDaemonItem.title == "更新后台服务到 v\(kExpectedHelperVer)" &&
                   !hostMenu.menuUninstallItem.isHidden && hostMenu.menuUninstallItem.isEnabled,
                   "R6 #9 connected(outdated v2.3.2) after trayMenu.update()")
         }
@@ -4299,6 +4300,211 @@ func testDiagnosticsReleaseLinksAndExternalDrivePrecheck() {
     print("  [OK] R28 (C31/C35/C44) Diagnostics sanitization, static ReleaseLinks, ExternalDrivePrecheck & SIPGuide passed")
 }
 
+func testVolumeContainmentAndRefreshOrdering() {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let mounts = tmp.appendingPathComponent("Volumes")
+    let detector = ExternalDrivePrecheck()
+    func scan() -> [String] { ExternalDrivePrecheck.detectExternalWoWVolumes(volumesRoot: mounts.path) }
+    func mkdir(_ dir: URL) throws { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+
+    do {
+        try mkdir(mounts)
+        defer { try? fm.removeItem(at: tmp) }
+        let internalApps = tmp.appendingPathComponent("Internal/Applications")
+        let image = mounts.appendingPathComponent("Install")
+        let other = mounts.appendingPathComponent("Install-backup")
+        let genuine = mounts.appendingPathComponent("游戏 SSD")
+        try mkdir(internalApps.appendingPathComponent("World of Warcraft/_forever_"))
+        try mkdir(image)
+        try fm.createSymbolicLink(at: image.appendingPathComponent("Applications"), withDestinationURL: internalApps)
+        check(scan().isEmpty, "An install image must not inherit a local installation")
+        try mkdir(other.appendingPathComponent("World of Warcraft/_retail_"))
+        try mkdir(image.appendingPathComponent("Games"))
+        try fm.createSymbolicLink(at: image.appendingPathComponent("Games/World of Warcraft"),
+                                  withDestinationURL: other.appendingPathComponent("World of Warcraft"))
+        check(scan() == ["Install-backup"], "A common path prefix does not imply containment")
+        try mkdir(genuine.appendingPathComponent("Library/World of Warcraft/_forever_"))
+        try fm.createSymbolicLink(atPath: genuine.appendingPathComponent("Games").path, withDestinationPath: "Library")
+        check(scan() == ["Install-backup", "游戏 SSD"], "Same-volume aliases remain usable alongside an image")
+        try fm.removeItem(at: other)
+        try fm.createSymbolicLink(at: mounts.appendingPathComponent("Alias"), withDestinationURL: genuine)
+        check(scan() == ["游戏 SSD"], "Broken links and volume-root aliases cannot create extra hints")
+        try fm.removeItem(at: genuine)
+        check(scan().isEmpty, "No hints after unplug")
+    } catch { check(false, "volume fixture: \(error)") }
+
+    var callbacks: [ExternalDrivePrecheck.Completion] = []
+    var updates: [[String]] = []
+    for _ in 0..<3 {
+        detector.refresh(start: { callbacks.append($0) }, update: { updates.append($0) })
+    }
+    callbacks[0](["old"])
+    callbacks[2]([])
+    callbacks[1](["older"])
+    check(updates == [[]], "Only the newest mount result may update the panel")
+    detector.refresh(start: { $0(["SSD"]) }, update: { updates.append($0) })
+    check(updates == [[], ["SSD"]], "New mount can still show a real drive")
+    print("  [OK] Volume boundary, internal aliases, unplug and out-of-order scans")
+}
+
+func testStaleRecoveryAndSIPHints() {
+    var session = HelperProtocolSession()
+    session.resetForHandshake()
+    _ = session.ingestLine("READY\tpid=23\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=304\tcaps=inst_v1", monoNow: 0)
+    _ = session.ingestLine("HELLO_OK\tproto=2\tepoch=304\tcaps=inst_v1", monoNow: 0)
+    func send(_ seq: Int, _ worker: Int, age: Int, at mono: Double) {
+        _ = session.ingestLine("SNAP_BEGIN\tepoch=304\tseq=\(seq)\tcount=0\tcap_trunc=0\twseq=\(worker)\twage_ms=\(age)\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", monoNow: mono)
+        _ = session.ingestLine("SNAP_END\tepoch=304\tseq=\(seq)\tcount=0", monoNow: mono)
+        check(session.state.snapshotSeq == seq, "test snapshot committed")
+    }
+    var daemon = DaemonLifecycleSession()
+    func plan(_ st: HelperState) -> BattleNetLaunchRecoveryPlan {
+        _ = daemon.applyReadyState(st)
+        return daemon.battleNetLaunchRecoveryPlan(installed: true, isSocketOpen: true, registrationStatus: .enabled)
+    }
+    send(1, 1, age: 1, at: 1)
+    let good = session.state
+    check(good.effectiveBattleNetRunning(local: false) && !good.isStateStale, "normal helper wins")
+    for sip: SIPDebugStatus in [.allowed, .restricted, .unknown] {
+        for running in [true, false] {
+            var st = good
+            st.sipStatus = sip
+            st.bnetRunning = running
+            _ = plan(st)
+            let ui = daemon.resolveConnectedDisplay(controls: daemon.controlsState(installed: true))
+            check(ui.hintText.contains("从战网正常进入游戏") == (sip == .allowed && running), "SIP CTA \(sip)")
+            if sip != .allowed {
+                check(ui.hintText.contains("SIP") && ui.hintTone == .orange && !ui.hintText.contains("点击"), "SIP guide may already be expanded")
+                check(ui.hintText.contains("暂时无法确认") == (sip == .unknown), "unknown is distinct")
+            }
+        }
+    }
+    _ = plan(good)
+    check(daemon.lastKnownConnectedState == good, "establish pre-wake baseline after SIP cases")
+    _ = session.markWakeFromSleep(monoNow: 7.4)
+    let first = plan(session.state)
+    check(first.kind == .proceedDirect && daemon.shouldOfferTrayReconnect && !session.state.effectiveBattleNetRunning(local: false), "no stale green or launch interruption during wake")
+    check(session.onPingTick(monoNow: 7.6) == nil && !session.state.shouldWarnBeforeBattleNet, "wake grace measured from wake")
+    send(2, 1, age: 12345, at: 8)
+    check(!session.state.shouldWarnBeforeBattleNet && session.state.isStateStale, "old frame cannot cancel wake grace")
+    let limit = 7.4 + HelperProtocolSession.silentStaleWallSeconds
+    check(session.onPingTick(monoNow: limit - 0.01) == nil, "still in grace")
+    check(session.onPingTick(monoNow: limit) != nil, "one callback when grace expires")
+    let stalled = session.state
+    let recovery = plan(stalled)
+    check(daemon.canExecuteManualReconnect(installed: true) && recovery.kind == .reconnectStaleDaemon &&
+          recovery.secondaryButtonTitle == "仍打开战网" && recovery.hasCancelButton, "manual recovery and launch choice")
+    check(daemon.lastKnownConnectedState == good, "old frame does not replace last good state")
+    let diag = DiagnosticsBuilder.buildReport(state: stalled, cachedLocalSIP: nil, daemonInstalled: true,
+        macOSVersion: "test", externalWoWDetected: false, recentLogs: [], localBattleNetRunning: false)
+    check(diag.contains("Battle.net (local, helper stale): stopped") && diag.contains("stale=yes") &&
+          !diag.contains("Battle.net (helper): running"), "diagnostics agree with local state")
+    var off = stalled
+    off.bnetRunning = false
+    check(off.effectiveBattleNetRunning(local: true), "local can also switch to running")
+    send(3, 2, age: 1, at: 15)
+    check(plan(session.state).kind == .proceedDirect && !daemon.shouldOfferTrayReconnect && session.state.wakeGraceUntil == nil, "recovery removes action")
+    _ = session.markWakeFromSleep(monoNow: 16)
+    send(4, 3, age: 1, at: 16.1)
+    check(session.state.hasAuthoritativeHelperBattleNet && session.state.wakeGraceUntil == nil, "fresh before grace expires")
+    _ = session.onPingTick(monoNow: 30)
+    check(plan(session.state).kind == .reconnectStaleDaemon, "ordinary silence after recovery")
+    _ = session.markWakeFromSleep(monoNow: 30)
+    _ = session.markWakeFromSleep(monoNow: 35)
+    check(session.onPingTick(monoNow: 37) == nil, "last wake wins")
+    check(session.onPingTick(monoNow: 42)?.staleReason == "silent" && session.state.shouldWarnBeforeBattleNet, "wake with no frames expires")
+    var legacy = good
+    legacy.negotiationState = .v1Settled
+    legacy.hasInstanceSnapshots = false
+    legacy.hasReceivedLegacyState = true
+    legacy.isStateStale = true
+    check(plan(legacy).kind == .reconnectStaleDaemon && !legacy.effectiveBattleNetRunning(local: false), "legacy stale recovery")
+    daemon.daemonOpInProgress = true
+    check(plan(legacy).kind == .waitDeploying && !daemon.canExecuteManualReconnect(installed: true), "maintenance remains protected")
+    print("  [OK] SIP consistency, stale/local Battle.net, manual reconnect, wake grace and maintenance")
+}
+
+func testApprovalAndDropTiming() {
+    for failures in 0...5 {
+        for pollFirst in [false, true] {
+            var retry = ReconnectBackoff()
+            retry.observeRegistration(.requiresApproval)
+            for _ in 0..<failures { retry.recordFailure(monoNow: 100) }
+            if pollFirst {
+                retry.recordFailure(monoNow: 150)
+                retry.observeRegistration(.enabled)
+                check(retry.shouldAttempt(monoNow: 150), "approval lifts idle delay, even with \(failures) prior failures")
+            }
+            retry.observeRegistration(.enabled)
+            check(retry.takeApprovalRetry(status: .enabled), "one foreground retry for either ordering")
+            retry.recordFailure(monoNow: 151)
+            retry.observeRegistration(.enabled)
+            check(!retry.takeApprovalRetry(status: .enabled) && !retry.shouldAttempt(monoNow: 152.9),
+                  "switching windows cannot repeatedly reset the timer")
+            check(retry.shouldAttempt(monoNow: 153), "normal follow-up after first failure")
+        }
+    }
+    for last: LegacyDaemonRegistrationStatus in [.unknown, .notRegistered, .notFound, .requiresApproval] {
+        var retry = ReconnectBackoff()
+        retry.observeRegistration(.requiresApproval)
+        retry.observeRegistration(.enabled)
+        retry.observeRegistration(last)
+        check(!retry.takeApprovalRetry(status: last), "approval cannot initiate connection after state change")
+        retry.observeRegistration(.enabled)
+        check(retry.takeApprovalRetry(status: .enabled) == (last == .requiresApproval), "no stale retry after removal")
+    }
+    var retry = ReconnectBackoff()
+    retry.observeRegistration(.requiresApproval)
+    retry.observeRegistration(.enabled)
+    retry.reset() // poll completed the handshake or the service was removed
+    check(!retry.takeApprovalRetry(status: .enabled), "successful background connection cancels pending activation")
+    retry.connectionDropped(from: .handshaking, monoNow: 70)
+    check(retry.nextAttemptMono == 72 && retry.consecutiveFailures == 1, "failed handshake backs off")
+    retry.connectionDropped(from: .disconnected, monoNow: 71)
+    check(retry.nextAttemptMono == 72 && retry.consecutiveFailures == 1, "a failed poll must not be double-counted")
+    retry.connectionDropped(from: .ready, monoNow: 71)
+    check(retry.consecutiveFailures == 0 && retry.shouldAttempt(monoNow: 71), "established connection retries at the next poll")
+    print("  [OK] Approval orderings, old approval invalidation and reconnect timing")
+}
+
+func testPinnedServicePresentation() {
+    var service = HelperState()
+    service.phase = .ready
+    service.daemonMode = true
+    service.helperVersion = kExpectedHelperVer
+    service.helperBuild = kExpectedHelperBuild
+    service.sipStatus = .allowed
+    service.negotiationState = .v2Ready
+    service.hasInstanceSnapshots = true
+    service.hasCompletedInitialScan = true
+    var daemon = DaemonLifecycleSession()
+    _ = daemon.applyReadyState(service)
+    check(service.daemonVersionRelation == .exact && daemon.controlsState(installed: true).primaryAction == .uninstall,
+          "a matching service must never require reinstallation")
+    let report = DiagnosticsBuilder.buildReport(state: service, cachedLocalSIP: .allowed, daemonInstalled: true,
+        macOSVersion: "test", externalWoWDetected: false, recentLogs: [])
+    check(report.contains(kAppVersion) && report.contains("app_build=\(kAppBuild)") &&
+          report.contains("expected helper \(kExpectedHelperVer) build \(kExpectedHelperBuild)"), "report distinguishes GUI and service")
+    var old = service
+    old.helperVersion = "3.0.2"
+    old.helperBuild = 3103
+    _ = daemon.applyReadyState(old)
+    let update = daemon.controlsState(installed: true)
+    check(update.primaryAction == .update && update.menuDaemonTitle == "更新后台服务到 v\(kExpectedHelperVer)",
+          "the menu advertises the actual service version")
+    daemon.handleDisconnect()
+    check(daemon.controlsState(installed: true).menuDaemonTitle == "重装后台服务 (v\(kExpectedHelperVer))",
+          "the reinstall target uses the service version")
+    var newer = service
+    newer.helperVersion = futureHelperVersion
+    _ = daemon.applyReadyState(newer)
+    let controls = daemon.controlsState(installed: true)
+    check(controls.primaryAction == .newerDaemon && !controls.buttonEnabled && !daemon.canStartUninstall,
+          "a newer service is never downgraded or removed")
+    print("  [OK] GUI vs helper version, upgrade, reconnect, reinstall and no downgrade")
+}
+
 func testWindowLabelsAndRetailMiss() {
     let tz = TimeZone(secondsFromGMT: 0)!
     func window(_ id: UInt64, _ flavor: String, _ patch: Int? = nil, state: String = "active") -> HelperInstanceState {
@@ -4662,7 +4868,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
             check(dOld.controlsState(installed: true).primaryAction == .update, "R27 old \(oldPreVer) offers .update")
         }
 
-        let releasedHelpers = [("3.0.0", 3100), ("3.0.1-rc.1", 3101), ("3.0.1", 3102), ("3.0.2", 3103)]
+        let releasedHelpers = [("3.0.0", 3100), ("3.0.1-rc.1", 3101), ("3.0.1", 3102), ("3.0.2", 3103), ("3.0.3", 3104)]
         for (version, build) in releasedHelpers where version != kExpectedHelperVer || build != kExpectedHelperBuild {
             var prior = HelperState()
             _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(version)\tbuild=\(build)\tenabled=1\tproto=2\tepoch=50\tcaps=inst_v1", into: &prior)
@@ -7448,6 +7654,10 @@ struct SwiftTestRunner {
         testProtocolV2SnapshotsFreshnessAndR10R11R16()
         testDiagnosticsReleaseLinksAndExternalDrivePrecheck()
         testControlCenterViewModel()
+        testVolumeContainmentAndRefreshOrdering()
+        testStaleRecoveryAndSIPHints()
+        testApprovalAndDropTiming()
+        testPinnedServicePresentation()
         testWindowLabelsAndRetailMiss()
         testR25R26R27LifecycleAndBuildIdentity()
         testR18R19R21HardeningC22ToC36()

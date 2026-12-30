@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
 APP="$BUILD/CN-WoW Patcher.app"
-APP_VER="${APP_VER:-3.0.3}"
-APP_BUILD="${APP_BUILD:-3104}"
+APP_VER="${APP_VER:-3.0.4}"
+APP_BUILD="${APP_BUILD:-3106}"
 MIN_MACOS="14.0"
 
 CORE_SRCS=(
@@ -33,6 +33,30 @@ for notice in LICENSE THIRD_PARTY_NOTICES.txt; do
     fi
 done
 
+# Check the GUI and service independently before touching a previous build.
+GUI_APP_VER="$(sed -n 's/^let kAppVersion[[:space:]]*=[[:space:]]*"v\([^"]*\)".*/\1/p' "$ROOT/app/StatusFormatter.swift")"
+GUI_APP_BUILD="$(sed -n 's/^let kAppBuild[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$ROOT/app/StatusFormatter.swift")"
+GUI_HLP_VER="$(sed -n 's/^let kExpectedHelperVer[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/app/StatusFormatter.swift")"
+GUI_HLP_BUILD="$(sed -n 's/^let kExpectedHelperBuild[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$ROOT/app/StatusFormatter.swift")"
+C_HLP_VER="$(sed -n 's/^#define HELPER_VER[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/helper/cnwow_helper.c")"
+C_HLP_BUILD="$(sed -n 's/^#define HELPER_BUILD[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$ROOT/helper/cnwow_helper.c")"
+if [ -z "$GUI_APP_VER" ] || [ -z "$GUI_APP_BUILD" ] || \
+   [ "$APP_VER" != "$GUI_APP_VER" ] || [ "$APP_BUILD" != "$GUI_APP_BUILD" ] || \
+   [ -z "$C_HLP_VER" ] || [ -z "$C_HLP_BUILD" ] || \
+   [ "$GUI_HLP_VER" != "$C_HLP_VER" ] || [ "$GUI_HLP_BUILD" != "$C_HLP_BUILD" ]; then
+    echo "ERROR: version/build mismatch between build settings, GUI and helper source" >&2
+    exit 1
+fi
+# Only local development builds may reuse a previous, explicitly pinned service.
+# Production packages and the GitHub release workflow still require one version.
+APP_SHORT_VER="$APP_VER"
+if [[ "$APP_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$ ]]; then
+    APP_SHORT_VER="${APP_VER%%-dev.*}"
+elif [ "$APP_VER" != "$C_HLP_VER" ] || [ "$APP_BUILD" != "$C_HLP_BUILD" ]; then
+    echo "ERROR: a distribution build requires matching GUI and helper versions" >&2
+    exit 1
+fi
+
 mkdir -p "$BUILD"
 
 echo "[1/5] Compiling cnwow-probe & cnwow-helper (arm64 C, min macOS ${MIN_MACOS})..."
@@ -51,9 +75,9 @@ cat > "$BUILD/helper-Info.plist" << EOF
     <key>CFBundleName</key>
     <string>CN-WoW Patcher Helper</string>
     <key>CFBundleShortVersionString</key>
-    <string>${APP_VER}</string>
+    <string>${C_HLP_VER}</string>
     <key>CFBundleVersion</key>
-    <string>${APP_BUILD}</string>
+    <string>${C_HLP_BUILD}</string>
 </dict>
 </plist>
 EOF
@@ -137,7 +161,7 @@ cat > "$APP/Contents/Info.plist" << EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>${APP_VER}</string>
+    <string>${APP_SHORT_VER}</string>
     <key>CFBundleVersion</key>
     <string>${APP_BUILD}</string>
     <key>LSMinimumSystemVersion</key>
@@ -171,20 +195,12 @@ APP_PLIST_VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" 
 HLP_PLIST_VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$BUILD/helper-Info.plist")"
 APP_PLIST_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Contents/Info.plist")"
 HLP_PLIST_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$BUILD/helper-Info.plist")"
-GUI_APP_VER="$(sed -n 's/^let kAppVersion[[:space:]]*=[[:space:]]*"v\([^"]*\)".*/\1/p' "$ROOT/app/StatusFormatter.swift")"
-GUI_HLP_VER="$(sed -n 's/^let kExpectedHelperVer[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/app/StatusFormatter.swift")"
-GUI_HLP_BUILD="$(sed -n 's/^let kExpectedHelperBuild[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$ROOT/app/StatusFormatter.swift")"
-C_HLP_VER="$(sed -n 's/^#define HELPER_VER[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/helper/cnwow_helper.c")"
-C_HLP_BUILD="$(sed -n 's/^#define HELPER_BUILD[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$ROOT/helper/cnwow_helper.c")"
-if [ -z "$APP_PLIST_VER" ] || [ "$APP_PLIST_VER" != "$HLP_PLIST_VER" ] || \
-   [ "$APP_PLIST_VER" != "$GUI_APP_VER" ] || [ "$APP_PLIST_VER" != "$GUI_HLP_VER" ] || \
-   [ "$APP_PLIST_VER" != "$C_HLP_VER" ] || \
-   [ -z "$APP_PLIST_BUILD" ] || [ "$APP_PLIST_BUILD" != "$HLP_PLIST_BUILD" ] || \
-   [ "$APP_PLIST_BUILD" != "$GUI_HLP_BUILD" ] || [ "$APP_PLIST_BUILD" != "$C_HLP_BUILD" ]; then
-    echo "ERROR: version/build mismatch: app_plist=${APP_PLIST_VER}(${APP_PLIST_BUILD}) helper_plist=${HLP_PLIST_VER}(${HLP_PLIST_BUILD}) gui_app=${GUI_APP_VER} gui_helper=${GUI_HLP_VER}(${GUI_HLP_BUILD}) c_helper=${C_HLP_VER}(${C_HLP_BUILD})" >&2
+if [ "$APP_PLIST_VER" != "$APP_SHORT_VER" ] || [ "$APP_PLIST_BUILD" != "$GUI_APP_BUILD" ] || \
+   [ "$HLP_PLIST_VER" != "$C_HLP_VER" ] || [ "$HLP_PLIST_BUILD" != "$C_HLP_BUILD" ]; then
+    echo "ERROR: version/build mismatch between bundle metadata and source" >&2
     exit 1
 fi
-echo "  [OK] versions aligned=${APP_PLIST_VER} (build=${APP_PLIST_BUILD})"
+echo "  [OK] GUI $GUI_APP_VER ($APP_PLIST_BUILD, plist $APP_PLIST_VER), helper $HLP_PLIST_VER ($HLP_PLIST_BUILD)"
 
 for bin in "$APP/Contents/MacOS/CN-WoW Patcher" "$APP/Contents/Helpers/cnwow-helper" "$BUILD/cnwow-probe"; do
     minos="$(otool -l "$bin" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /minos / && !m{m=$2} END{print m}')"

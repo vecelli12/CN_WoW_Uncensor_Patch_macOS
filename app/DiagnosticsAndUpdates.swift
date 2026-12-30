@@ -136,6 +136,8 @@ enum DiagnosticsBuilder {
             let bnetFact: String
             if state.hasAuthoritativeHelperBattleNet {
                 bnetFact = "Battle.net (helper): \(state.bnetRunning ? "running" : "stopped")"
+            } else if state.isStaleAfterScan {
+                bnetFact = "Battle.net (local, helper stale): \(localBnetStr)"
             } else {
                 bnetFact = "Battle.net (local, awaiting initial scan): \(localBnetStr)"
             }
@@ -249,7 +251,7 @@ enum DiagnosticsBuilder {
         var lines: [String] = [
             "=== CN-WoW Patcher for macOS · 脱敏诊断报告 ===",
             "Generated: \(ts)",
-            "App Version: \(kAppVersion) (expected helper \(kExpectedHelperVer) build \(kExpectedHelperBuild))",
+            "App Version: \(kAppVersion) (expected helper \(kExpectedHelperVer) build \(kExpectedHelperBuild)) | app_build=\(kAppBuild)",
             "macOS: \(macOSVersion)",
             "LaunchDaemon Installed: \(daemonInstalled ? "yes" : "no") | System Registration: \(registrationStatus.diagnosticLabel)",
             "External Volume WoW Precheck (standard paths): \(externalWoWDetected ? "detected" : "none")",
@@ -288,9 +290,32 @@ enum DiagnosticsBuilder {
 }
 
 // MARK: - External Drive Precheck (Standard-Path Read-Only Hint; Refreshed on Mount/Unmount)
-enum ExternalDrivePrecheck {
-    /// Checks standard World of Warcraft directories on non-root mounted volumes under `volumesRoot`.
-    /// Skips symlinks (such as `/Volumes/Macintosh HD -> /`) so internal system volumes are never flagged.
+final class ExternalDrivePrecheck {
+    // Both refresh requests and their completions run on the main queue. A late
+    // result must never restore hints for a disk that has already disappeared.
+    typealias Completion = ([String]) -> Void
+    private var generation: UInt64 = 0
+
+    func refresh(start: (@escaping Completion) -> Void = scan, update: @escaping Completion) {
+        assert(Thread.isMainThread)
+        generation &+= 1
+        let ticket = generation
+        start { [weak self] volumes in
+            assert(Thread.isMainThread)
+            guard let self = self, self.generation == ticket else { return }
+            update(volumes)
+        }
+    }
+
+    private static func scan(_ finish: @escaping Completion) {
+        DispatchQueue.global(qos: .utility).async {
+            let volumes = detectExternalWoWVolumes()
+            DispatchQueue.main.async { finish(volumes) }
+        }
+    }
+
+    /// Only standard directories on the volume itself qualify. In particular,
+    /// many DMGs contain "Applications -> /Applications" on the startup disk.
     /// Note: Custom arbitrary subdirectories are not exhaustively walked to avoid slow I/O on large external disks.
     static func detectExternalWoWVolumes(
         volumesRoot: String = "/Volumes",
@@ -311,18 +336,18 @@ enum ExternalDrivePrecheck {
         for entry in entries.sorted() {
             if entry.hasPrefix(".") { continue }
             let volPath = (volumesRoot as NSString).appendingPathComponent(entry)
-            if let attrs = try? fileManager.attributesOfItem(atPath: volPath),
-               let ftype = attrs[.type] as? FileAttributeType,
-               ftype == .typeSymbolicLink {
-                continue
-            }
+            guard let attrs = try? fileManager.attributesOfItem(atPath: volPath),
+                  attrs[.type] as? FileAttributeType == .typeDirectory,
+                  let device = attrs[.systemNumber] as? NSNumber else { continue }
+            let root = URL(fileURLWithPath: volPath, isDirectory: true).resolvingSymlinksInPath()
             for sub in subpaths {
-                let candidate = (volPath as NSString).appendingPathComponent(sub)
-                var isDir: ObjCBool = false
-                if fileManager.fileExists(atPath: candidate, isDirectory: &isDir), isDir.boolValue {
-                    found.append(entry)
-                    break
-                }
+                let path = root.appendingPathComponent(sub, isDirectory: true).resolvingSymlinksInPath().path
+                guard path.hasPrefix(root.path + "/"),
+                      let info = try? fileManager.attributesOfItem(atPath: path),
+                      info[.type] as? FileAttributeType == .typeDirectory,
+                      info[.systemNumber] as? NSNumber == device else { continue }
+                found.append(entry)
+                break
             }
         }
         return found

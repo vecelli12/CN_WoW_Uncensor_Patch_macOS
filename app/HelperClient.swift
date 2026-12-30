@@ -108,6 +108,7 @@ struct HelperProtocolSession {
         resyncRequestedSeq = 0
 
         state.phase = .disconnected
+        state.wakeGraceUntil = nil
         state.negotiationState = .unnegotiated
         state.negotiatedProto = 1
         state.hasInstanceSnapshots = false
@@ -280,6 +281,7 @@ struct HelperProtocolSession {
             state.instanceOrdinals = [:]
             state.capTruncated = false
             state.isStateStale = false
+            state.wakeGraceUntil = nil
             state.staleReason = ""
             state.initialSyncTimedOut = false
             state.peerSnapshotCount = 0
@@ -374,6 +376,7 @@ struct HelperProtocolSession {
             state.lastValidSnapshotAt = now
             lastFreshMonoSec = mono
             state.isStateStale = false
+            state.wakeGraceUntil = nil
             state.staleReason = ""
             missedFreshCycles = 0
             receivedFreshSinceLastTick = true
@@ -615,6 +618,7 @@ struct HelperProtocolSession {
                 state.lastFreshSnapshotSeq = snap.seq
                 lastFreshMonoSec = mono
                 state.isStateStale = false
+                state.wakeGraceUntil = nil
                 state.staleReason = ""
                 missedFreshCycles = 0
                 receivedFreshSinceLastTick = true
@@ -668,6 +672,15 @@ struct HelperProtocolSession {
             return nil
         }
 
+        // Do not charge the time before sleep to this wake, even if a stale
+        // worker frame arrives before the first fresh one.
+        if state.isStaleAfterScan, let deadline = state.wakeGraceUntil {
+            guard mono >= deadline else { return nil }
+            state.wakeGraceUntil = nil
+            if state.staleReason == "wake" { state.staleReason = "silent" }
+            return state
+        }
+
         // 1. Monotonic elapsed deadline check ALWAYS runs first (R18 C03: delayed timer cannot miss staleness!)
         if let lastMono = lastFreshMonoSec {
             if mono - lastMono >= Self.silentStaleWallSeconds {
@@ -708,8 +721,9 @@ struct HelperProtocolSession {
 
     /// Invoked on system sleep wake: immediately mark stale until a fresh post-wake snapshot arrives (§2.2).
     /// R32: Never clears an already-established `initialSyncTimedOut` and never prematurely sets it.
-    mutating func markWakeFromSleep() -> HelperState? {
+    mutating func markWakeFromSleep(monoNow: TimeInterval = Date.timeIntervalSinceReferenceDate) -> HelperState? {
         guard state.phase == .ready else { return nil }
+        state.wakeGraceUntil = state.hasObservedProcessScan ? monoNow + Self.silentStaleWallSeconds : nil
         pendingSnapshot = nil
         receivedFreshSinceLastTick = false
         state.isStateStale = true
@@ -942,7 +956,7 @@ final class HelperClient {
         queue.async { [weak self] in
             guard let self = self, self.fd >= 0, self.session.state.phase == .ready else { return }
             let gen = self.connectGen
-            if let staleState = self.session.markWakeFromSleep() {
+            if let staleState = self.session.markWakeFromSleep(monoNow: ProcessInfo.processInfo.systemUptime) {
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.isActiveGeneration(gen) else { return }
                     self.onState?(staleState)
@@ -1205,6 +1219,7 @@ final class HelperClient {
             state.hasCompletedInitialScan = true
             state.lastValidSnapshotAt = Date()
             state.isStateStale = false
+            state.wakeGraceUntil = nil
             return .state(state)
         }
         return nil

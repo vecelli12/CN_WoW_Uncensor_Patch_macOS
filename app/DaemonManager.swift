@@ -69,9 +69,49 @@ struct ReconnectBackoff: Equatable {
     private(set) var consecutiveFailures: Int = 0
     private(set) var nextAttemptMono: TimeInterval = 0
 
-    mutating func reset() {
+    // A failed poll can observe system approval before the application returns
+    // to the foreground. Keep that one retry independent of the UI label.
+    private enum Approval { case idle, waiting, retryOnActivation }
+    private var approval: Approval = .idle
+
+    private mutating func resetDelay() {
         consecutiveFailures = 0
         nextAttemptMono = 0
+    }
+
+    mutating func observeRegistration(_ status: LegacyDaemonRegistrationStatus) {
+        switch status {
+        case .requiresApproval:
+            approval = .waiting
+        case .enabled where approval == .waiting:
+            approval = .retryOnActivation
+            resetDelay()
+        case .notRegistered, .notFound:
+            approval = .idle
+        case .unknown:
+            if approval == .retryOnActivation { approval = .idle }
+        case .enabled:
+            break
+        }
+    }
+
+    mutating func takeApprovalRetry(status: LegacyDaemonRegistrationStatus) -> Bool {
+        guard status == .enabled && approval == .retryOnActivation else { return false }
+        reset()
+        return true
+    }
+
+    mutating func connectionDropped(from previous: ConnectionPhase, monoNow: TimeInterval) {
+        switch previous {
+        case .ready: reset()
+        case .handshaking: recordFailure(monoNow: monoNow)
+        case .disconnected: break  // the failed poll already counted this attempt
+        }
+    }
+
+    mutating func reset() {
+        approval = .idle
+        resetDelay()
     }
 
     func shouldAttempt(monoNow: TimeInterval) -> Bool {
@@ -888,6 +928,7 @@ struct DaemonLifecycleSession {
         // strictly within the 5-second pendingDaemonVerify window (guarded by daemonVerifyGen + hard 5s timeout).
         // R39: Clear currentConnectionVerifyTimedOut on disconnect so a prior verify timeout NEVER poisons a new connection at t=0s.
         latestState.phase = .disconnected
+        latestState.wakeGraceUntil = nil
         latestState.negotiationState = .unnegotiated
         latestState.negotiatedProto = 1
         latestState.hasInstanceSnapshots = false
@@ -903,6 +944,7 @@ struct DaemonLifecycleSession {
 
     mutating func handleReconnectAttemptFailed() {
         latestState.phase = .disconnected
+        latestState.wakeGraceUntil = nil
         latestState.negotiationState = .unnegotiated
         latestState.negotiatedProto = 1
         latestState.hasInstanceSnapshots = false
@@ -945,7 +987,7 @@ struct DaemonLifecycleSession {
 
     /// Single source of truth for exposing & authorizing zero-password "重新连接后台" (R32, R33 & R33-P3 busy).
     var canExecuteTrayReconnect: Bool {
-        !isMaintenanceBusy && (isNegotiationSyncTimedOut || isInitialScanPendingTimedOutOrStale)
+        !isMaintenanceBusy && (isNegotiationSyncTimedOut || isInitialScanPendingTimedOutOrStale || latestState.isStaleAfterScan)
     }
 
     /// Unified predicate for exposing zero-password "重新连接后台" in the tray menu (alias of `canExecuteTrayReconnect`).
@@ -958,7 +1000,7 @@ struct DaemonLifecycleSession {
         !isMaintenanceBusy && latestState.phase == .disconnected && installed
     }
 
-    /// Unified manual reconnect authorization across both sync-timeout/initial-scan-pending and installed-disconnected states.
+    /// Share the same gate for a stalled connection, initial sync and an installed, disconnected service.
     func canExecuteManualReconnect(installed: Bool) -> Bool {
         canExecuteTrayReconnect || canExecuteDisconnectedReconnect(installed: installed)
     }
@@ -1259,7 +1301,7 @@ struct DaemonLifecycleSession {
                     primaryAction: .update,
                     buttonTitle: "更新后台服务",
                     buttonEnabled: true,
-                    menuDaemonTitle: "更新后台服务到 \(kAppVersion)",
+                    menuDaemonTitle: "更新后台服务到 v\(kExpectedHelperVer)",
                     menuDaemonEnabled: true,
                     menuUninstallHidden: false,
                     menuUninstallEnabled: true
@@ -1281,7 +1323,7 @@ struct DaemonLifecycleSession {
                 primaryAction: .reinstall,
                 buttonTitle: "重装后台服务",
                 buttonEnabled: true,
-                menuDaemonTitle: "重装后台服务 (\(kAppVersion))",
+                menuDaemonTitle: "重装后台服务 (v\(kExpectedHelperVer))",
                 menuDaemonEnabled: true,
                 menuUninstallHidden: false,
                 menuUninstallEnabled: true
@@ -1481,6 +1523,16 @@ struct DaemonLifecycleSession {
                 hasCancelButton: false
             )
         }
+        if latestState.shouldWarnBeforeBattleNet {
+            return BattleNetLaunchRecoveryPlan(
+                kind: .reconnectStaleDaemon,
+                alertTitle: "后台状态暂未更新",
+                alertBody: "目前无法确认反和谐是否生效。建议先重新连接后台，也可以先打开战网更新游戏。",
+                primaryButtonTitle: "重新连接后台",
+                secondaryButtonTitle: "仍打开战网",
+                hasCancelButton: true
+            )
+        }
         let ctl = controlsState(installed: installed)
         if latestState.isConnected && isNegotiationSyncTimedOut && ctl.primaryAction != .newerDaemon {
             let actionTitle = ctl.buttonTitle
@@ -1522,6 +1574,7 @@ enum BattleNetLaunchRecoveryKind: Equatable {
     case waitHandshaking
     case openLoginItemsApproval
     case reconnectApprovedDaemon
+    case reconnectStaleDaemon
     case waitInitialScan
     case syncTimedOutRepair(installed: Bool)
     case installOrReinstallDaemon(installed: Bool)

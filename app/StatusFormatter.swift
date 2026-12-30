@@ -1,9 +1,10 @@
 import Foundation
 
 // MARK: - Shared App & Helper Constants
-let kAppVersion           = "v3.0.3"
-let kExpectedHelperVer    = "3.0.3"
-let kExpectedHelperBuild  = 3104
+let kAppVersion           = "v3.0.4"
+let kAppBuild             = 3106
+let kExpectedHelperVer    = "3.0.4"
+let kExpectedHelperBuild  = 3106
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -230,6 +231,8 @@ struct HelperState: Equatable {
     var lastPeerResponseAt: Date? = nil
     var lastValidSnapshotAt: Date? = nil
     var isStateStale = false
+    // Wake grace suppresses the launch warning, never the stale indication.
+    var wakeGraceUntil: TimeInterval? = nil
     var staleReason = ""
     var initialSyncTimedOut = false // R32: decoupled from wake/staleness so pre-first-frame wake can neither fake nor erase sync timeout
     var peerSnapshotCount: UInt64 = 0 // R38: incremented ONLY when peer commits a valid STATE or SNAP_END (never by local wake/ping tick)
@@ -269,7 +272,7 @@ struct HelperState: Equatable {
     /// R42: True only when the helper has delivered an actual observed process-scan state for Battle.net
     /// (v2 requires a completed initial scan wseq > 0; v1 requires a received legacy STATE).
     /// Before that, bnet=0 in wseq=0 snapshots is merely the helper's uninitialized default.
-    var hasAuthoritativeHelperBattleNet: Bool {
+    var hasObservedProcessScan: Bool {
         guard phase == .ready && !protocolIncompatible else { return false }
         switch negotiationState {
         case .v2Ready:
@@ -279,6 +282,22 @@ struct HelperState: Equatable {
         case .unnegotiated, .negotiatingV2, .incompatible:
             return false
         }
+    }
+
+    var hasAuthoritativeHelperBattleNet: Bool {
+        hasObservedProcessScan && !isStateStale
+    }
+
+    var isStaleAfterScan: Bool {
+        hasObservedProcessScan && isStateStale
+    }
+
+    var shouldWarnBeforeBattleNet: Bool {
+        isStaleAfterScan && wakeGraceUntil == nil
+    }
+
+    func effectiveBattleNetRunning(local: @autoclosure () -> Bool) -> Bool {
+        hasAuthoritativeHelperBattleNet ? bnetRunning : local()
     }
 
     /// Controls (toggle / WAKE) are disabled while negotiating v2, incompatible, unknown version (§4),
@@ -1136,10 +1155,21 @@ enum StatusFormatter {
             )
         }
         if st.isStateStale {
+            if st.shouldWarnBeforeBattleNet {
+                return BottomHint(text: "后台状态未更新，可在菜单栏点击「重新连接后台」", tone: .orange)
+            }
             return BottomHint(
                 text: "后台暂未返回最新有效状态，正在等待连接或工作线程恢复…",
                 tone: .orange
             )
+        }
+        switch st.sipStatus {
+        case .restricted:
+            return BottomHint(text: "反和谐暂时无法生效，详情见上方「SIP 调试」", tone: .orange)
+        case .unknown:
+            return BottomHint(text: "暂时无法确认 SIP 状态，请稍后再试或查看日志", tone: .orange)
+        case .allowed:
+            break
         }
         if st.hasPermDenied {
             return BottomHint(

@@ -59,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var isLaunchingBattleNet = false            // R34: coalesces concurrent Battle.net launch attempts
     private var pollTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
+    private let externalDrivePrecheck = ExternalDrivePrecheck()
     private var mountObserver: NSObjectProtocol?
     private var unmountObserver: NSObjectProtocol?
 
@@ -94,20 +95,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         client.onState = { [weak self] st in self?.applyState(st) }
         client.onLog = { [weak self] line, isHistory in self?.appendLog(line, isHistory: isHistory) }
-        client.onDisconnect = { [weak self] in
-            guard let self = self else { return }
-            let wasReady = (self.latestState.phase == .ready)
-            self.daemonSession.handleDisconnect()
-            self.toggleSession.handleDisconnect()
-            if wasReady {
-                self.reconnectBackoff.reset()
-            } else {
-                // M06: Handshake dropped before reaching .ready -> keep backing off instead of resetting.
-                self.reconnectBackoff.recordFailure(monoNow: ProcessInfo.processInfo.systemUptime)
-            }
-            self.appendLog("[系统] 与后台服务断开连接")
-            self.refreshLocalIndicators()
-        }
+        // HelperClient delivers .disconnected before onDisconnect. Handle the
+        // transition once in applyState, where the previous phase is still available.
 
         probeLocalSIPOnce()
         probeExternalWoWVolumesAsync()
@@ -124,6 +113,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             guard let self = self else { return }
             if self.client.isConnected {
                 self.client.sendPingAndCheckFreshness()
+                // A silent helper may not emit more state callbacks while Battle.net starts or exits.
+                if self.latestState.isStaleAfterScan {
+                    self.refreshBattleNetIndicator(self.latestState)
+                }
             } else if !self.client.isSocketOpen && !self.daemonOpInProgress {
                 let mono = ProcessInfo.processInfo.systemUptime
                 guard self.reconnectBackoff.shouldAttempt(monoNow: mono) else { return }
@@ -174,13 +167,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         guard !client.isConnected && !client.isSocketOpen else { return }
         let prevReg = viewModel.registrationStatus
         let freshReg = DaemonManager.queryLegacyDaemonRegistrationStatus()
-        viewModel.registrationStatus = freshReg
-        if prevReg == .requiresApproval && freshReg == .enabled && !daemonOpInProgress {
-            reconnectBackoff.reset()
+        observeRegistration(freshReg)
+        if !daemonOpInProgress && reconnectBackoff.takeApprovalRetry(status: freshReg) {
             if client.connect() {
                 appendLog("[系统] 检测到系统已批准后台服务，正在自动连接…")
                 return
             }
+            reconnectBackoff.recordFailure(monoNow: ProcessInfo.processInfo.systemUptime)
+            appendLog("[系统] 系统已批准后台服务，服务尚未就绪，稍后将自动重试")
         }
         if freshReg != prevReg {
             refreshLocalIndicators()
@@ -209,8 +203,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusMenuHideDockItem?.state = hideDockIcon ? .on : .off
     }
 
+    private func observeRegistration(_ status: LegacyDaemonRegistrationStatus) {
+        if !daemonOpInProgress { reconnectBackoff.observeRegistration(status) }
+        viewModel.registrationStatus = status
+    }
+
     private func refreshRegistrationStatus() {
-        viewModel.registrationStatus = DaemonManager.queryLegacyDaemonRegistrationStatus()
+        observeRegistration(DaemonManager.queryLegacyDaemonRegistrationStatus())
     }
 
     private func wireViewModelActions() {
@@ -583,15 +582,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func probeExternalWoWVolumesAsync() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let vols = ExternalDrivePrecheck.detectExternalWoWVolumes()
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.viewModel.externalWoWVolumes = vols
-                self.statusMenuRevealHelperItem?.isHidden = vols.isEmpty && !self.latestState.hasPermDenied
-                self.resizeMainWindowToFit()
-            }
-        }
+        externalDrivePrecheck.refresh(update: { [weak self] vols in
+            guard let self = self, self.viewModel.externalWoWVolumes != vols else { return }
+            self.viewModel.externalWoWVolumes = vols
+            self.statusMenuRevealHelperItem?.isHidden = vols.isEmpty && !self.latestState.hasPermDenied
+            self.resizeMainWindowToFit()
+        })
     }
 
     private func isBattleNetRunningLocally() -> Bool {
@@ -599,6 +595,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     // MARK: - State & Indicators Rendering
+    private func refreshBattleNetIndicator(_ st: HelperState) {
+        let running = st.effectiveBattleNetRunning(local: isBattleNetRunningLocally())
+        statusMenuBnetItem?.title = running ? "切换到战网" : "打开战网"
+        if viewModel.bnetRunning != running { viewModel.bnetRunning = running }
+    }
+
     private func refreshLocalIndicators() {
         refreshDaemonUI()
     }
@@ -625,7 +627,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         toggleSession.handleDisconnect()
         viewModel.isSocketOpen = false
-        viewModel.registrationStatus = regStatus
+        observeRegistration(regStatus)
         var disconnectedState = daemonSession.latestState
         if let knownEn = daemonSession.lastConfirmedEnabled {
             disconnectedState.enabled = knownEn
@@ -714,8 +716,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func applyState(_ st: HelperState) {
         if st.phase == .disconnected {
+            reconnectBackoff.connectionDropped(from: latestState.phase, monoNow: ProcessInfo.processInfo.systemUptime)
             daemonSession.handleDisconnect()
             toggleSession.handleDisconnect()
+            appendLog("[系统] 与后台服务断开连接")
             refreshLocalIndicators()
             return
         }
@@ -801,8 +805,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         uncensorEnabled = st.enabled
         statusMenuEnableItem?.state = st.enabled ? .on : .off
         // R42: Use local Battle.net detection until the helper has completed an authoritative process scan.
-        let effectiveBnetRunning = st.hasAuthoritativeHelperBattleNet ? st.bnetRunning : isBattleNetRunningLocally()
-        statusMenuBnetItem?.title = effectiveBnetRunning ? "切换到战网" : "打开战网"
+        refreshBattleNetIndicator(st)
 
         let sipText: String
         let sipTone: StatusTone
@@ -818,7 +821,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         viewModel.state = st
         viewModel.sipText = sipText
         viewModel.sipTone = sipTone
-        viewModel.bnetRunning = effectiveBnetRunning
         viewModel.showPermActions = st.hasPermDenied
         viewModel.instanceCards = cards
 
@@ -960,6 +962,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             appendLog(reason)
             return
         }
+        reconnectBackoff.reset()
         updateDaemonButtonTitle()
         refreshLocalIndicators()
 
@@ -988,6 +991,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             appendLog(reason)
             return
         }
+        reconnectBackoff.reset()
         updateDaemonButtonTitle()
         refreshLocalIndicators()
 
@@ -1109,7 +1113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func onOpenBattleNet() {
         let regStatus = DaemonManager.queryLegacyDaemonRegistrationStatus()
-        viewModel.registrationStatus = regStatus
+        observeRegistration(regStatus)
         let plan = daemonSession.battleNetLaunchRecoveryPlan(
             installed: isDaemonInstalled(),
             isSocketOpen: client.isSocketOpen,
@@ -1144,7 +1148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         // Re-validate state after modal returns so stale recovery intents cancel cleanly (R54).
         let freshReg = DaemonManager.queryLegacyDaemonRegistrationStatus()
-        viewModel.registrationStatus = freshReg
+        observeRegistration(freshReg)
         let freshPlan = daemonSession.battleNetLaunchRecoveryPlan(
             installed: isDaemonInstalled(),
             isSocketOpen: client.isSocketOpen,
@@ -1160,8 +1164,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 return
             }
             onOpenLoginItemsSettings()
-        case .reconnectApprovedDaemon:
-            guard freshPlan.kind == .reconnectApprovedDaemon else {
+        case .reconnectApprovedDaemon, .reconnectStaleDaemon:
+            guard freshPlan.kind == plan.kind else {
                 appendLog("[提示] 后台状态已变化，请核对后再操作")
                 refreshLocalIndicators()
                 return

@@ -13,8 +13,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
-#define HELPER_VER        "3.0.3"
-#define HELPER_BUILD      3104
+#define HELPER_VER        "3.0.4"
+#define HELPER_BUILD      3106
 
 volatile sig_atomic_t g_running = 1;
 
